@@ -36,9 +36,10 @@ jobs:
         run: |
           git config --global core.autocrlf false
           git config --global core.longpaths true
+          Add-MpPreference -ExclusionPath 'C:\msys64', $env:GITHUB_WORKSPACE, 'D:\a', $env:RUNNER_TEMP -ErrorAction SilentlyContinue
 
       - name: Checkout source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           submodules: false
 
@@ -47,7 +48,7 @@ jobs:
         run: bash scripts/ci/init-submodules.sh windows-arm64
 
       - name: Setup Node.js for Web UI
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version-file: .node-version
 
@@ -97,6 +98,8 @@ jobs:
               mingw-w64-clang-aarch64-libvpl \
               mingw-w64-clang-aarch64-openssl \
               mingw-w64-clang-aarch64-opus \
+              mingw-w64-clang-aarch64-python \
+              mingw-w64-clang-aarch64-zlib \
               mingw-w64-clang-aarch64-lld; then
               break
             fi
@@ -225,7 +228,7 @@ jobs:
           Write-Host 'PASS: ARM64 core starts cleanly under System32-only PATH.'
 
       - name: Upload ARM64 core artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: core-arm64
           path: dist/Sunshine-Foundation-Windows-ARM64
@@ -244,14 +247,14 @@ jobs:
           git config --global core.longpaths true
 
       - name: Checkout source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           submodules: false
 
       - name: Initialize pinned Foundation Panel submodule
         shell: pwsh
         run: |
-          git -c core.longpaths=true submodule update --init --depth 1 src_assets/common/sunshine-control-panel
+          git -c core.longpaths=true submodule update --init src_assets/common/sunshine-control-panel
           if ($LASTEXITCODE -ne 0) { throw 'Unable to checkout Panel submodule' }
           python scripts/arm64_gui_compat_patch.py src_assets/common/sunshine-control-panel
           if ($LASTEXITCODE -ne 0) { throw 'ARM64 updater guard patch failed' }
@@ -262,9 +265,9 @@ jobs:
           arch: arm64
 
       - name: Setup Node.js 24 for Panel
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: '24.x'
+          node-version: '24.22.3'
           cache: npm
           cache-dependency-path: src_assets/common/sunshine-control-panel/package-lock.json
 
@@ -301,7 +304,7 @@ jobs:
           Remove-Item dist/gui/check -Recurse -Force
 
       - name: Upload ARM64 GUI artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: gui-arm64
           path: dist/gui/sunshine-gui-windows-arm64.zip
@@ -315,21 +318,23 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout verification scripts
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           submodules: false
           sparse-checkout: scripts/check-arm64-pe.py
 
       - name: Download Core and GUI artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: artifacts
 
       - name: Assemble combined portable archive and checksums
         shell: pwsh
+        env:
+          INPUT_RELEASE_TAG: ${{ github.event.inputs.release_tag }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag = '${{ inputs.release_tag }}'
+          $tag = $env:INPUT_RELEASE_TAG
           if ([string]::IsNullOrWhiteSpace($tag)) { $tag = 'v2026.1206-arm64' }
           $stage = Join-Path (Get-Location).Path 'stage/Sunshine-Foundation-Windows-ARM64'
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
@@ -358,7 +363,7 @@ jobs:
           "PORTABLE_NAME=$portableName" >> $env:GITHUB_ENV
 
       - name: Upload combined portable archive artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: foundation-sunshine-windows-arm64-portable
           path: release/*
@@ -366,7 +371,7 @@ jobs:
           retention-days: 30
 
       - name: Publish GitHub Release
-        if: ${{ github.event_name == 'push' || inputs.publish_release != false }}
+        if: ${{ github.event_name == 'push' || github.event.inputs.publish_release != 'false' }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
