@@ -56,6 +56,7 @@ namespace webhook {
     std::shared_ptr<const configuration_t> active_configuration {
       std::make_shared<const configuration_t>()
     };
+    std::mutex active_configuration_mutex;
 
     bool
     use_chinese_content() {
@@ -1066,10 +1067,10 @@ namespace webhook {
       return false;
     }
 
-    std::atomic_store_explicit(
-      &active_configuration,
-      std::move(configuration.configuration_),
-      std::memory_order_release);
+    {
+      std::lock_guard lock { active_configuration_mutex };
+      active_configuration = std::move(configuration.configuration_);
+    }
     return true;
   }
 
@@ -1081,7 +1082,11 @@ namespace webhook {
 
   configuration_t
   current_configuration() {
-    const auto configuration = std::atomic_load_explicit(&active_configuration, std::memory_order_acquire);
+    std::shared_ptr<const configuration_t> configuration;
+    {
+      std::lock_guard lock { active_configuration_mutex };
+      configuration = active_configuration;
+    }
     return *configuration;
   }
 

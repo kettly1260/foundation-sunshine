@@ -131,7 +131,8 @@ jobs:
             -DBUILD_TRAY_TESTS=OFF \
             -DBUILD_WEB_UI=OFF \
             -DSUNSHINE_ASSETS_DIR=assets \
-            -DSUNSHINE_ENABLE_TRAY=OFF \
+            -DSUNSHINE_ENABLE_TRAY=ON \
+            -DSUNSHINE_ENABLE_LEGACY_TRAY=OFF \
             -DSUNSHINE_REQUIRE_TRAY=OFF \
             -DSUNSHINE_RTX_HDR=OFF \
             -DSUNSHINE_DLSSNR=OFF \
@@ -144,7 +145,10 @@ jobs:
         shell: msys2 {0}
         run: |
           set -euxo pipefail
-          ninja -C build-arm64 sunshine sunshinesvc dxgi-info audio-info qiin-tabtip alkaidlab_pyrowave_probe
+          if ! ninja -C build-arm64 sunshine sunshinesvc dxgi-info audio-info qiin-tabtip alkaidlab_pyrowave_probe 2>&1 | tee build-core.log; then
+            grep -E 'error:|fatal:|FAILED:|undefined symbol|ld\.lld:' build-core.log | head -n 10 | sed 's/^/::error::/' || true
+            exit 1
+          fi
           llvm-readobj --file-headers build-arm64/sunshine.exe | grep -i 'ARM64'
           llvm-readobj --file-headers build-arm64/tools/sunshinesvc.exe | grep -i 'ARM64'
 
@@ -287,8 +291,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Panel renderer build failed' }
           ./scripts/build-native-plugins.ps1 -Configuration Release -Target aarch64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { throw 'ARM64 stylus plugin build failed' }
-          cargo build --locked --manifest-path src-tauri/Cargo.toml --release --target aarch64-pc-windows-msvc
-          if ($LASTEXITCODE -ne 0) { throw 'ARM64 Tauri build failed' }
+          cargo build --locked --manifest-path src-tauri/Cargo.toml --release --target aarch64-pc-windows-msvc *>&1 | Tee-Object -FilePath build-gui.log
+          if ($LASTEXITCODE -ne 0) {
+            Select-String -Path build-gui.log -Pattern 'error(\[E\d+\])?:|FAILED|LINK : fatal error|unresolved external' | Select-Object -First 10 | ForEach-Object {
+              Write-Host "::error::$($_.Line)"
+            }
+            throw 'ARM64 Tauri build failed'
+          }
 
       - name: Package and verify ARM64 GUI bundle
         shell: pwsh

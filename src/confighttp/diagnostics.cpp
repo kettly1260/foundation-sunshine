@@ -31,6 +31,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #ifdef _WIN32
   #include "src/display_device/vdd_utils.h"
   #include "src/platform/windows/mic_write.h"
@@ -142,6 +143,7 @@ namespace confighttp::diagnostics {
       static constexpr std::uintmax_t MAX_RESPONSE_SIZE = 4 * 1024 * 1024;  // 4 MB
 
       static std::shared_ptr<const LogCacheSnapshot> log_cache;
+      static std::mutex log_cache_mutex;
 
       // Check file status
       std::error_code ec;
@@ -158,7 +160,11 @@ namespace confighttp::diagnostics {
       auto current_mtime_ns = current_mtime.time_since_epoch().count();
 
       // Refresh cache if file changed
-      auto snapshot = std::atomic_load(&log_cache);
+      std::shared_ptr<const LogCacheSnapshot> snapshot;
+      {
+        std::lock_guard lock { log_cache_mutex };
+        snapshot = log_cache;
+      }
       const bool cache_stale = !snapshot || current_size != snapshot->file_size || current_mtime_ns != snapshot->mtime_ns;
       if (cache_stale) {
         auto new_snap = std::make_shared<LogCacheSnapshot>();
@@ -193,12 +199,16 @@ namespace confighttp::diagnostics {
           new_snap->start_offset = 0;
         }
 
-        // CAS publish: avoid overwriting a newer snapshot from a concurrent thread
-        if (!std::atomic_compare_exchange_strong(&log_cache, &snapshot, std::shared_ptr<const LogCacheSnapshot>(new_snap))) {
-          // CAS failed: snapshot already updated by compare_exchange_strong
-        }
-        else {
-          snapshot = std::move(new_snap);
+        // Publish under lock: avoid overwriting a newer snapshot from a concurrent thread
+        {
+          std::lock_guard lock { log_cache_mutex };
+          if (log_cache == snapshot) {
+            log_cache = new_snap;
+            snapshot = std::move(new_snap);
+          }
+          else {
+            snapshot = log_cache;
+          }
         }
       }
 

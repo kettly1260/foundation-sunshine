@@ -132,10 +132,20 @@ namespace crash::detail {
       return mbi.State == MEM_COMMIT && (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) && !(mbi.Protect & PAGE_GUARD);
     }
 
+    std::uint64_t
+    context_pc(const CONTEXT &ctx) {
+#if defined(_M_ARM64) || defined(__aarch64__)
+      return ctx.Pc;
+#else
+      return ctx.Rip;
+#endif
+    }
+
     /// Frames of a context from the unwind data of the images; stops at a stack it cannot read.
     std::size_t
     unwind(CONTEXT ctx, frame_t *frames, std::size_t cap, bool system_lookup) {
       std::size_t n = 0;
+#if !defined(_M_ARM64) && !defined(__aarch64__)
       // A call through a null or wild function pointer faults at an address that holds no code: there is no unwind data for it and the walk used to
       // end with no frame, so every such crash got the same empty signature (feedback "access violation, unknown module"). The call pushed its
       // return address, it is the top of the stack: start at the caller instead.
@@ -169,6 +179,45 @@ namespace crash::detail {
         }
       }
       return n;
+#else
+      bool from_return_address = false;
+      if (!executable(ctx.Pc) && ctx.Lr != 0 && executable(ctx.Lr)) {
+        ctx.Pc = ctx.Lr;
+        from_return_address = true;
+      }
+      for (; n < cap; ++n) {
+        const std::uint64_t pc = ctx.Pc;
+        if (!pc) break;
+        resolve(pc, frames[n], system_lookup);
+        if (!readable(ctx.Sp, 16)) {
+          ++n;
+          break;
+        }
+        const std::uint64_t lookup = (n || from_return_address) && pc >= 4 ? pc - 4 : pc;
+        DWORD64 image_base = 0;
+        auto *entry = RtlLookupFunctionEntry(lookup, &image_base, nullptr);
+        if (!entry) {
+          if (n == 0 && !from_return_address && ctx.Lr != 0 && ctx.Lr != pc) {
+            ctx.Pc = ctx.Lr;
+            from_return_address = true;
+          }
+          else {
+            ++n;
+            break;
+          }
+        }
+        else {
+          PVOID handler_data = nullptr;
+          DWORD64 frame_pointer = 0;
+          RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, lookup, entry, &ctx, &handler_data, &frame_pointer, nullptr);
+          if (ctx.Pc == pc) {
+            ++n;
+            break;
+          }
+        }
+      }
+      return n;
+#endif
     }
 
     void
@@ -288,7 +337,7 @@ namespace crash::detail {
       wchar_t dump_path[path_cap + 160], meta_path[path_cap + 160];
       dump_path[0] = meta_path[0] = 0;
       frame_t first;
-      resolve(ctx.Rip, first, false);
+      resolve(context_pc(ctx), first, false);
       if (reports) {
         char stem[112];
         stem_noalloc(stem, sizeof(stem), now_unix(), kind, GetCurrentProcessId());
@@ -366,7 +415,7 @@ namespace crash::detail {
           std::memset(&g_req.rec, 0, sizeof(g_req.rec));
           RtlCaptureContext(&g_req.ctx);
           g_req.rec.ExceptionCode = 0xE0000001;
-          g_req.rec.ExceptionAddress = (PVOID) (std::uintptr_t) g_req.ctx.Rip;
+          g_req.rec.ExceptionAddress = (PVOID) (std::uintptr_t) context_pc(g_req.ctx);
           g_req.ep.ExceptionRecord = &g_req.rec;
           g_req.ep.ContextRecord = &g_req.ctx;
           g_req.exception = true;
