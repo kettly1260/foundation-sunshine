@@ -157,6 +157,7 @@ foreach(nvenc_sdk_entry IN LISTS nvenc_sdk_entries)
     validate_nvenc_sdk_headers(${sdk_version})
 endforeach()
 
+include_directories(SYSTEM "${CMAKE_SOURCE_DIR}/third-party/nvenc-headers/1301/include")
 include_directories(SYSTEM "${CMAKE_SOURCE_DIR}/third-party/nvenc-headers")
 file(GLOB_RECURSE NVENC_SOURCES CONFIGURE_DEPENDS
         "${CMAKE_SOURCE_DIR}/src/nvenc/*.h"
@@ -332,9 +333,6 @@ list(PREPEND PLATFORM_LIBRARIES
         hid
         iphlpapi
         ksuser
-        libssp.a
-        libstdc++.a
-        libwinpthread.a
         minhook::minhook
         nlohmann_json::nlohmann_json
         ntdll
@@ -354,6 +352,13 @@ list(PREPEND PLATFORM_LIBRARIES
         wlanapi
         wtsapi32
 )
+
+if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|aarch64)$")
+    list(APPEND PLATFORM_LIBRARIES
+            libssp.a
+            libstdc++.a
+            libwinpthread.a)
+endif()
 
 if(SUNSHINE_ENABLE_TRAY AND SUNSHINE_ENABLE_LEGACY_TRAY)
     list(APPEND PLATFORM_TARGET_FILES

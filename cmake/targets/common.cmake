@@ -47,7 +47,8 @@ else()
     target_sources(sunshine PRIVATE ${SUNSHINE_HOST_SOURCES} ${PLATFORM_TARGET_FILES})
 endif()
 if(WIN32)
-    target_link_libraries(sunshine PRIVATE Pyrowave::Runtime sunshine_windows_resources winhttp windowscodecs ole32 shell32 d2d1 dwrite)
+    target_compile_definitions(sunshine PRIVATE SUNSHINE_EXPERIMENTAL_NATIVE_MFT)
+    target_link_libraries(sunshine PRIVATE Pyrowave::Runtime sunshine_windows_resources winhttp windowscodecs ole32 shell32 d2d1 dwrite mfplat mfuuid mf d3d11 oleaut32 strmiids)
     install(FILES "${CMAKE_SOURCE_DIR}/third-party/pyrowave/LICENSE"
             DESTINATION "tools/pyrowave" RENAME "LICENSE.pyrowave" COMPONENT application)
     install(FILES "${CMAKE_SOURCE_DIR}/third-party/pyrowave/NOTICE.md"
@@ -126,6 +127,10 @@ if(SUNSHINE_SHARED_HOST_OBJECTS_ENABLED)
             ${SUNSHINE_EXTERNAL_LIBRARIES} ${EXTRA_LIBS}
             sunshine_project_options sunshine_crypto sunshine_ai_provider sunshine_ai_stream
             alkaidlab_ds5_core alkaidlab_usbip_core alkaidlab_stun_codec brotli_dec)
+    if(WIN32)
+        target_compile_definitions(sunshine_host_objects PRIVATE SUNSHINE_EXPERIMENTAL_NATIVE_MFT)
+        target_link_libraries(sunshine_host_objects PRIVATE mfplat mfuuid mf d3d11 oleaut32 strmiids)
+    endif()
     foreach(dep ${SUNSHINE_TARGET_DEPENDENCIES})
         add_dependencies(sunshine_host_objects ${dep})
     endforeach()

@@ -59,6 +59,9 @@ extern "C" {
 #ifdef _WIN32
   #include "nvenc/win/nvenc_dynamic_factory.h"
   #include "platform/windows/display.h"
+  #if defined(SUNSHINE_EXPERIMENTAL_NATIVE_MFT)
+    #include "platform/windows/native_mft_encoder.h"
+  #endif
   #include "platform/windows/pyrowave/color_metadata.h"
   #include "platform/windows/pyrowave/cpu_encoder.h"
   #include "platform/windows/pyrowave/gpu_encoder.h"
@@ -656,6 +659,7 @@ namespace video {
     ALWAYS_REPROBE = 1 << 9,  ///< This is an encoder of last resort and we want to aggressively probe for a better one
     YUV444_SUPPORT = 1 << 10,  ///< Encoder may support 4:4:4 chroma sampling depending on hardware
     ASYNC_TEARDOWN = 1 << 11,  ///< Encoder supports async teardown on a different thread
+    FIXED_GOP_SIZE = 1 << 12,  ///< Media Foundation uses periodic keyframes instead of on-demand IDR
   };
 
   class frame_timestamp_ring_t {
@@ -707,6 +711,10 @@ namespace video {
 
     std::array<entry_t, 256> entries {};
   };
+
+#if defined(_WIN32) && defined(SUNSHINE_EXPERIMENTAL_NATIVE_MFT)
+  #include "platform/windows/native_mft_sunshine.inc"
+#endif
 
   class avcodec_encode_session_t: public encode_session_t {
   public:
@@ -1859,7 +1867,70 @@ namespace video {
   };
 #endif
 
+#ifdef _WIN32
+  // Windows Media Foundation provides vendor-neutral hardware video encoding.
+  // Ported from upstream LizardByte/Sunshine; capabilities are probed per codec.
+  encoder_t mediafoundation {
+    "mediafoundation"sv,
+    std::make_unique<encoder_platform_formats_avcodec>(
+      AV_HWDEVICE_TYPE_D3D11VA, AV_HWDEVICE_TYPE_NONE,
+      AV_PIX_FMT_D3D11,
+      AV_PIX_FMT_NV12, AV_PIX_FMT_NONE,
+      AV_PIX_FMT_NONE, AV_PIX_FMT_NONE,
+      dxgi_init_avcodec_hardware_input_buffer),
+    {
+      {
+        { "hw_encoding"s, 1 },
+        { "rate_control"s, "cbr"s },
+        { "scenario"s, "display_remoting"s },
+      },
+      {}, {}, {}, {}, {},
+      "av1_mf"s,
+    },
+    {
+      {
+        { "hw_encoding"s, 1 },
+        { "rate_control"s, "cbr"s },
+        { "scenario"s, "display_remoting"s },
+      },
+      {}, {}, {}, {}, {},
+      "hevc_mf"s,
+    },
+    {
+      {
+        { "hw_encoding"s, 1 },
+        { "rate_control"s, "cbr"s },
+        { "scenario"s, "display_remoting"s },
+      },
+      {}, {}, {}, {}, {},
+      "h264_mf"s,
+    },
+    PARALLEL_ENCODING | FIXED_GOP_SIZE
+  };
+
+  #if defined(SUNSHINE_EXPERIMENTAL_NATIVE_MFT)
+  // Opt-in native Qualcomm/Windows hardware Media Foundation path (8-bit SDR 4:2:0).
+  encoder_t mf_native_encoder {
+    "mf_native"sv,
+    std::make_unique<encoder_platform_formats_avcodec>(
+      AV_HWDEVICE_TYPE_D3D11VA, AV_HWDEVICE_TYPE_NONE, AV_PIX_FMT_D3D11,
+      AV_PIX_FMT_NV12, AV_PIX_FMT_NONE, AV_PIX_FMT_NONE, AV_PIX_FMT_NONE,
+      dxgi_init_avcodec_hardware_input_buffer),
+    { {}, {}, {}, {}, {}, {}, "av1_mf"s },
+    { {}, {}, {}, {}, {}, {}, "hevc_mf"s },
+    { {}, {}, {}, {}, {}, {}, "h264_mf"s },
+    PARALLEL_ENCODING
+  };
+  #endif
+#endif
+
   static const std::vector<encoder_t *> encoders {
+#if defined(_WIN32) && (defined(_M_ARM64) || defined(__aarch64__))
+  #if defined(SUNSHINE_EXPERIMENTAL_NATIVE_MFT)
+    &mf_native_encoder,
+  #endif
+    &mediafoundation,
+#endif
 #ifndef __APPLE__
     &nvenc,
     &vulkan,  // Vulkan encoder (cross-platform)
@@ -1867,6 +1938,12 @@ namespace video {
 #ifdef _WIN32
     &quicksync,
     &amdvce,
+  #if !defined(_M_ARM64) && !defined(__aarch64__)
+    #if defined(SUNSHINE_EXPERIMENTAL_NATIVE_MFT)
+    &mf_native_encoder,
+    #endif
+    &mediafoundation,
+  #endif
 #endif
 #ifdef __linux__
     &vaapi,
@@ -2846,6 +2923,12 @@ namespace video {
     std::optional<std::chrono::steady_clock::time_point> frame_timestamp,
     std::optional<platf::frame_pipeline_trace_t> pipeline_trace) {
     auto &session = *session_ptr;
+#if defined(_WIN32) && defined(SUNSHINE_EXPERIMENTAL_NATIVE_MFT)
+    if (auto native_session = dynamic_cast<native_mft_encode_session_t *>(&session)) {
+      return encode_native_mft(frame_nr, *native_session, packets, channel_data, frame_timestamp, std::move(pipeline_trace));
+    }
+    else
+#endif
     if (auto avcodec_session = dynamic_cast<avcodec_encode_session_t *>(&session)) {
       return encode_avcodec(frame_nr, *avcodec_session, packets, channel_data, frame_timestamp, std::move(pipeline_trace));
     }
@@ -2962,12 +3045,19 @@ namespace video {
       // B-frames delay decoder output, so never use them
       ctx->max_b_frames = 0;
 
-      // Use an infinite GOP length since I-frames are generated on demand
-      ctx->gop_size = encoder.flags & LIMITED_GOP_SIZE ?
-                        std::numeric_limits<std::int16_t>::max() :
-                        std::numeric_limits<int>::max();
+      // Media Foundation does not reliably honor on-demand IDR requests.
+      // Use a bounded GOP rather than the infinite GOP of other backends.
+      if (encoder.flags & FIXED_GOP_SIZE) {
+        ctx->gop_size = 120;
+        ctx->keyint_min = 120;
+      }
+      else {
+        ctx->gop_size = encoder.flags & LIMITED_GOP_SIZE ?
+                          std::numeric_limits<std::int16_t>::max() :
+                          std::numeric_limits<int>::max();
 
-      ctx->keyint_min = std::numeric_limits<int>::max();
+        ctx->keyint_min = std::numeric_limits<int>::max();
+      }
 
       // Some client decoders have limits on the number of reference frames
       if (config.numRefFrames) {
@@ -3572,6 +3662,13 @@ namespace video {
                                                                                  cap_initial_encoder_bitrate(config.bitrate, config::host_max_bitrate_kbps(), 0));
     std::unique_ptr<encode_session_t> session;
 
+#if defined(_WIN32) && defined(SUNSHINE_EXPERIMENTAL_NATIVE_MFT)
+    if (encoder.name == "mf_native") {
+      auto converted = boost::dynamic_pointer_cast<platf::avcodec_encode_device_t>(std::move(encode_device));
+      session = make_native_mft_encode_session(effective_config, std::move(converted));
+    }
+    else
+#endif
     if (dynamic_cast<platf::avcodec_encode_device_t *>(encode_device.get())) {
       // The RPU splice needs to grow the encoded access unit, which only the
       // native NVENC/AMF paths own end to end; an AVPacket cannot be resized
@@ -3810,8 +3907,18 @@ namespace video {
       auto amf_session = dynamic_cast<amf_encode_session_t *>(session.get());
       return amf_session && amf_session->has_pending_output();
     };
+    auto has_pending_async_output = [&]() {
+      if (has_amf_output()) return true;
+#if defined(_WIN32) && defined(SUNSHINE_EXPERIMENTAL_NATIVE_MFT)
+      auto native_session = dynamic_cast<native_mft_encode_session_t *>(session.get());
+      if (native_session && native_session->encoder) {
+        return native_session->encoder->pending_count() != 0;
+      }
+#endif
+      return false;
+    };
     auto pop_image_interruptible = [&](const std::chrono::duration<double, std::milli> &wait_time, bool allow_input_preemption) -> image_pop_result_t {
-      if (!has_amf_output() && (!allow_input_preemption || wait_time <= input_activity_poll_interval)) {
+      if (!has_pending_async_output() && (!allow_input_preemption || wait_time <= input_activity_poll_interval)) {
         return images->pop(wait_time);
       }
 
@@ -3824,10 +3931,17 @@ namespace video {
           amf_output_failed = true;
           return {};
         }
+#if defined(_WIN32) && defined(SUNSHINE_EXPERIMENTAL_NATIVE_MFT)
+        if (collect_native_mft_outputs(*session, packets, channel_data)) {
+          BOOST_LOG(error) << "Native MFT output polling failed during capture wait";
+          amf_output_failed = true;
+          return {};
+        }
+#endif
         const auto remaining_wait = std::chrono::duration<double, std::milli> { deadline - std::chrono::steady_clock::now() };
         if (remaining_wait <= 0ms) return images->pop(0ms);
         auto slice_wait = remaining_wait;
-        if (has_amf_output()) {
+        if (has_pending_async_output()) {
           slice_wait = std::min(slice_wait, amf_output_poll_interval);
         }
         else if (allow_input_preemption) {
@@ -3938,6 +4052,13 @@ namespace video {
         if (backend_failure_handler) backend_failure_handler();
         break;
       }
+#if defined(_WIN32) && defined(SUNSHINE_EXPERIMENTAL_NATIVE_MFT)
+      if (collect_native_mft_outputs(*session, packets, channel_data)) {
+        BOOST_LOG(error) << "Native MFT asynchronous output failed";
+        if (backend_failure_handler) backend_failure_handler();
+        break;
+      }
+#endif
 
       consume_input_activity();
       auto input_boost_active = input_activity_boost_policy.useful && std::chrono::steady_clock::now() < input_boost_until;
@@ -4998,8 +5119,14 @@ namespace video {
 
     auto packets = mail::man->queue<packet_t>(mail::video_packets);
     auto encode_start = std::chrono::steady_clock::now();
+    int64_t probe_frame = 1;
     while (!packets->peek()) {
-      if (encode(1, session, packets, 0, {}, {})) {
+      const auto index =
+#if defined(_WIN32) && defined(SUNSHINE_EXPERIMENTAL_NATIVE_MFT)
+        encoder.name == "mf_native" ? probe_frame++ :
+#endif
+        1;
+      if (encode(index, session, packets, 0, {}, {})) {
         return -1;
       }
       // Timeout protection: if encoding takes more than 5 seconds, it's likely hung
@@ -5134,6 +5261,9 @@ namespace video {
 
     auto test_hevc = every_codec ? !(encoder.flags & H264_ONLY) : active_hevc_mode >= 2 || (active_hevc_mode == 0 && !(encoder.flags & H264_ONLY));
     auto test_av1 = every_codec ? !(encoder.flags & H264_ONLY) : active_av1_mode >= 2 || (active_av1_mode == 0 && !(encoder.flags & H264_ONLY));
+#if defined(_WIN32) && defined(SUNSHINE_EXPERIMENTAL_NATIVE_MFT)
+    if (encoder.name == "mf_native") test_av1 = false;  // AV1 deferred pending Qualcomm driver support
+#endif
 
     encoder.h264.capabilities.set();
     encoder.hevc.capabilities.set();
@@ -5492,6 +5622,11 @@ namespace video {
       candidate_storage.push_back(*candidate);
       encoder_list.push_back(&candidate_storage.back());
     }
+#if defined(_WIN32) && defined(SUNSHINE_EXPERIMENTAL_NATIVE_MFT) && !defined(_M_ARM64) && !defined(__aarch64__)
+    if (config::video.encoder != "mf_native") {
+      std::erase_if(encoder_list, [](const encoder_t *e) { return e->name == "mf_native"; });
+    }
+#endif
 
     // If we already have a good encoder, check to see if another probe is required
     const auto last_probe = probe_memo.last();

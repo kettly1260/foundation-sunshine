@@ -21,7 +21,7 @@ export function countApps(payload) {
 }
 
 // The host reports its active encoder with the internal name; this table only fixes the spelling.
-const ENCODER_NAMES = { nvenc: 'NVENC', amd: 'AMF', amf: 'AMF', quicksync: 'Quick Sync', qsv: 'Quick Sync', vaapi: 'VA-API', videotoolbox: 'VideoToolbox', software: 'Software', vulkan: 'Vulkan' }
+const ENCODER_NAMES = { nvenc: 'NVENC', amd: 'AMF', amf: 'AMF', quicksync: 'Quick Sync', qsv: 'Quick Sync', mf_native: 'Native MFT', mediafoundation: 'Media Foundation', vaapi: 'VA-API', videotoolbox: 'VideoToolbox', software: 'Software', vulkan: 'Vulkan' }
 
 /** Display name of config.active_encoder, or '' when the host reports none. */
 export function encoderLabel(value) {

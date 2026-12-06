@@ -41,8 +41,13 @@ const formatCards = computed(() => ['auto', 'h264', 'hevc', 'av1'].map((value) =
 // the encoder
 const adapters = computed(() => (Array.isArray(props.config.adapters) ? props.config.adapters.map((a) => String(a?.name || '')) : []))
 const missing = (id) => adapters.value.length > 0 && CARD[id] && !adapters.value.some((n) => CARD[id].test(n))
+const extraEncoders = computed(() => (props.platform === 'windows' ? [
+  { value: 'mf_native', label: 'Native MFT', text: 'Qualcomm / Windows', icon: 'memory', disabled: false },
+  { value: 'mediafoundation', label: 'Media Foundation', text: 'FFmpeg MF', icon: 'memory', disabled: false },
+] : []))
 const encoderCards = computed(() => [
   { value: '', label: x.value.encoding.encoderAuto, text: x.value.encoding.encoderAutoText, icon: ICON.auto },
+  ...extraEncoders.value,
   ...(props.encoders || []).map((e) => ({ value: VALUE[e.id] ?? e.id, label: NAME[e.id] || t('config.encoder_software'), text: missing(e.id) ? x.value.encoding.encoderMissing.replace('{vendor}', VENDOR[e.id]) : VENDOR[e.id] || '', icon: ICON[e.id] || 'memory', disabled: missing(e.id) })),
 ])
 const encoder = computed({ get: () => String(props.config.encoder ?? ''), set: (value) => { props.config.encoder = value; viewing.value = '' } })

@@ -3,6 +3,7 @@
 #
 # usage: init-submodules.sh <profile>
 #   windows          everything the Windows host build links or includes
+#   windows-arm64    everything the Windows ARM64 host build links or includes
 #   windows-package  windows, plus the Panel (the installer setup UI is built from it)
 #   none             nothing
 #
@@ -71,7 +72,7 @@ pyrowave_and_granite() {
 
 case "$profile" in
   none) exit 0 ;;
-  windows|windows-package)
+  windows|windows-arm64|windows-package)
     t0=$SECONDS
     stamp() { echo "[submodules] $1: $((SECONDS - t0)) s"; }
     plain=(third-party/googletest third-party/nanors third-party/nvapi third-party/ViGEmClient third-party/tray
@@ -84,7 +85,9 @@ case "$profile" in
 
     pids=(); names=()
     background() { local name="$1"; shift; "$@" & pids+=($!); names+=("$name"); }
-    background build-deps sparse_submodule third-party/build-deps dist/Windows-AMD64
+    build_deps_dir="dist/Windows-AMD64"
+    [[ "$profile" == windows-arm64 ]] && build_deps_dir="dist/Windows-ARM64"
+    background build-deps sparse_submodule third-party/build-deps "$build_deps_dir"
     background AMF sparse_submodule third-party/AMF amf/public/include
     background plain update -- "${plain[@]}"
     # The Granite chain is the slowest, so it gets its own job and starts at once.

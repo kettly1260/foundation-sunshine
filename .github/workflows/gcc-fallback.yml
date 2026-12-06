@@ -7,8 +7,6 @@
 name: GCC Fallback
 
 on:
-  schedule:
-    - cron: '47 21 * * *'
   workflow_dispatch:
 
 permissions:

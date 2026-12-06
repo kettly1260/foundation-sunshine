@@ -269,6 +269,8 @@ namespace input {
 
     std::list<std::vector<uint8_t>> input_queue;
     std::mutex input_queue_lock;
+    // Exactly one input task owns this stream's queue; guarded by input_queue_lock.
+    bool input_task_scheduled = false;
 
     thread_pool_util::ThreadPool::task_id_t mouse_left_button_timeout;
 
@@ -2337,12 +2339,23 @@ namespace input {
     }
   }
 
-  /**
-   * @brief Called on a thread pool thread to process an input message.
-   * @param input The input context pointer.
-   */
+  // A single worker owns packet dispatch for a stream, preserving mouse,
+  // keyboard and pen event order even with multiple task-pool threads.
   void
-  passthrough_next_message(std::shared_ptr<input_t> input) {
+  passthrough_queued_messages(std::shared_ptr<input_t> input);
+
+  void
+  schedule_input_packet_task(const std::shared_ptr<input_t> &input) {
+    task_pool.push(passthrough_queued_messages, input);
+  }
+
+  /**
+   * @brief Called on a thread pool thread to process one queued input message.
+   * @param input The input context pointer.
+   * @return false when the queue is drained, true otherwise.
+   */
+  bool
+  passthrough_next_message(std::shared_ptr<input_t> &input) {
     // 'entry' backs the 'payload' pointer, so they must remain in scope together
     std::vector<uint8_t> entry;
     PNV_INPUT_HEADER payload;
@@ -2355,7 +2368,8 @@ namespace input {
 
       // If all entries have already been processed, nothing to do
       if (input->input_queue.empty()) {
-        return;
+        input->input_task_scheduled = false;
+        return false;
       }
 
       // Pop off the first entry, which we will send
@@ -2364,7 +2378,9 @@ namespace input {
       input->input_queue.pop_front();
 
       if (!input->activity_tracker.evaluate(payload, entry.size()).has_value()) {
-        return;
+        // A rejected packet was dequeued. Continue dispatching remaining
+        // messages under the same stream ownership.
+        return true;
       }
 
       // Try to batch with remaining items on the queue
@@ -2463,6 +2479,30 @@ namespace input {
     if (should_raise_input_activity) {
       input->input_activity_event->raise(std::chrono::steady_clock::now());
     }
+    return true;
+  }
+
+  void
+  passthrough_queued_messages(std::shared_ptr<input_t> input) {
+    // A bounded batch prevents persistent input bursts from starving other
+    // task-pool jobs; only this task may dispatch packets for this stream.
+    constexpr std::size_t packets_per_task = 32;
+    for (std::size_t i = 0; i < packets_per_task; ++i) {
+      if (!passthrough_next_message(input)) {
+        return;
+      }
+    }
+    bool more;
+    {
+      std::lock_guard lock { input->input_queue_lock };
+      more = !input->input_queue.empty();
+      if (!more) {
+        input->input_task_scheduled = false;
+      }
+    }
+    if (more) {
+      schedule_input_packet_task(input);
+    }
   }
 
   /**
@@ -2473,6 +2513,7 @@ namespace input {
   void
   passthrough(std::shared_ptr<input_t> &input, std::vector<std::uint8_t> &&input_data) {
     bool report_pen_barrel_roll = false;
+    bool schedule_task = false;
     {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
       if (input->input_stopped) {
@@ -2515,12 +2556,18 @@ namespace input {
         }
       }
       input->input_queue.push_back(std::move(input_data));
+      if (!input->input_task_scheduled) {
+        input->input_task_scheduled = true;
+        schedule_task = true;
+      }
     }
     if (report_pen_barrel_roll && input->on_pen_barrel_roll) {
       auto callback = input->on_pen_barrel_roll;
       task_pool.push([callback = std::move(callback)]() { callback(); });
     }
-    task_pool.push(passthrough_next_message, input);
+    if (schedule_task) {
+      schedule_input_packet_task(input);
+    }
   }
 
   void
@@ -2553,6 +2600,7 @@ namespace input {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
       input->input_stopped = true;
       input->input_queue.clear();
+      input->input_task_scheduled = false;
       input->pen_roll_probe.reset();
     }
     task_pool.cancel(key_press_repeat_id);

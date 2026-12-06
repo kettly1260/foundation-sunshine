@@ -32,7 +32,9 @@ endfunction()
 add_library(sunshine_project_options INTERFACE)
 target_compile_features(sunshine_project_options INTERFACE cxx_std_23)
 if(MINGW)
-    target_link_options(sunshine_project_options INTERFACE -static)
+    if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|aarch64)$")
+        target_link_options(sunshine_project_options INTERFACE -static)
+    endif()
     target_compile_options(sunshine_project_options INTERFACE $<$<COMPILE_LANGUAGE:RC>:--use-temp-file>)
     # fs-gnu-ld-gc-sections-20261116: discard unreferenced Release sections after
     # each function/data item is emitted separately.

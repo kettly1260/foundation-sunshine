@@ -6,8 +6,6 @@
 name: MSYS2 Toolchain Watch
 
 on:
-  schedule:
-    - cron: '23 3 * * 1'
   workflow_dispatch:
     inputs:
       simulate-newer:

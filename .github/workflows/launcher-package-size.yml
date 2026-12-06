@@ -1,8 +1,6 @@
 name: Launcher package size
 
 on:
-  push:
-    branches: [perf/tools-package-size]
   workflow_dispatch:
 
 permissions:

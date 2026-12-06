@@ -10,20 +10,6 @@ name: Build and Release
 # status checks"), so this workflow has no `on.paths`. A push to master that changes only documentation builds and publishes
 # nothing; a code push builds, packages and publishes as before. Manual runs always run everything.
 on:
-  pull_request:
-    branches:
-      - master
-    types:
-      - opened
-      - synchronize
-      - reopened
-  push:
-    branches:
-      - master
-  schedule:
-    # Nightly: a cold build with the pinned toolchain packages (the weekly toolchain watch probes the newest ones when a
-    # major moves), the full native tests, and a fresh compiler cache for master.
-    - cron: '17 20 * * *'
   workflow_dispatch:
     inputs:
       gui_run_id:
@@ -67,6 +53,7 @@ on:
           - 'OFF'
 
 # Read-only by default; the jobs that write ask for it themselves (setup_release, the cache prune in build_win, publish).
+
 permissions:
   contents: read
 

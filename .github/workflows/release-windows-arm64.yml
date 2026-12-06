@@ -1,0 +1,392 @@
+name: Build and Release Windows ARM64
+
+on:
+  push:
+    branches:
+      - arm64-main
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Publish artifacts to GitHub Releases'
+        type: boolean
+        default: true
+      release_tag:
+        description: 'GitHub Release tag name'
+        type: string
+        default: 'v2026.1206-arm64'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: '${{ github.workflow }}-${{ github.ref }}'
+  cancel-in-progress: true
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+
+jobs:
+  build-core-arm64:
+    name: Build Native ARM64 Core & Web UI
+    runs-on: windows-11-arm
+    timeout-minutes: 180
+    steps:
+      - name: Configure git line endings and long paths
+        shell: pwsh
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - name: Initialize required Windows ARM64 submodules
+        shell: bash
+        run: bash scripts/ci/init-submodules.sh windows-arm64
+
+      - name: Setup Node.js for Web UI
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+
+      - name: Fetch pinned foundation-ui and build Web UI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $sha = (Get-Content scripts/ci/foundation-ui.sha -Raw).Trim()
+          $dir = "$env:GITHUB_WORKSPACE\..\ds5-ui-m3e"
+          git init -q $dir
+          git -C $dir fetch -q --depth 1 https://github.com/AlkaidLab/foundation-ui $sha
+          git -C $dir -c advice.detachedHead=false checkout -q FETCH_HEAD
+          npm ci --prefix $dir --no-audit --no-fund
+          npm ci --no-audit --no-fund
+          New-Item -ItemType Directory -Force -Path build-arm64 | Out-Null
+          $env:SUNSHINE_SOURCE_ASSETS_DIR = "$env:GITHUB_WORKSPACE\src_assets"
+          $env:SUNSHINE_ASSETS_DIR = "$env:GITHUB_WORKSPACE\build-arm64"
+          npm run build
+
+      - name: Set up MSYS2 CLANGARM64
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: clangarm64
+          update: true
+          install: >-
+            git
+            python
+
+      - name: Install native ARM64 build dependencies
+        shell: msys2 {0}
+        run: |
+          set -euxo pipefail
+          sed -i '1iServer = https://repo.msys2.org/mingw/$repo/' /etc/pacman.d/mirrorlist.mingw
+          sed -i '1iServer = https://repo.msys2.org/msys/$arch/' /etc/pacman.d/mirrorlist.msys
+          for attempt in 1 2 3; do
+            if timeout 600 pacman --disable-download-timeout -S --needed --noconfirm \
+              mingw-w64-clang-aarch64-toolchain \
+              mingw-w64-clang-aarch64-cmake \
+              mingw-w64-clang-aarch64-ninja \
+              mingw-w64-clang-aarch64-pkgconf \
+              mingw-w64-clang-aarch64-boost \
+              mingw-w64-clang-aarch64-cppwinrt \
+              mingw-w64-clang-aarch64-curl-winssl \
+              mingw-w64-clang-aarch64-miniupnpc \
+              mingw-w64-clang-aarch64-nlohmann-json \
+              mingw-w64-clang-aarch64-libvpl \
+              mingw-w64-clang-aarch64-openssl \
+              mingw-w64-clang-aarch64-opus \
+              mingw-w64-clang-aarch64-lld; then
+              break
+            fi
+            if [[ "$attempt" -eq 3 ]]; then
+              echo "MSYS2 package installation failed after 3 attempts" >&2
+              exit 1
+            fi
+            sleep "$((attempt * 15))"
+          done
+          cmake --version
+          clang++ --version
+
+      - name: Configure Windows ARM64 CMake
+        shell: msys2 {0}
+        env:
+          MSYS2_PATH_TYPE: inherit
+        run: |
+          set -euxo pipefail
+          windres_path="$(cygpath -m "$(command -v windres)")"
+          cmake -S . -B build-arm64 -G Ninja \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld \
+            -DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=lld \
+            -DCMAKE_RC_COMPILER="$windres_path" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_DOCS=OFF \
+            -DBUILD_TESTS=OFF \
+            -DBUILD_TRAY_TESTS=OFF \
+            -DBUILD_WEB_UI=OFF \
+            -DSUNSHINE_ASSETS_DIR=assets \
+            -DSUNSHINE_ENABLE_TRAY=OFF \
+            -DSUNSHINE_REQUIRE_TRAY=OFF \
+            -DSUNSHINE_RTX_HDR=OFF \
+            -DSUNSHINE_DLSSNR=OFF \
+            -DSUNSHINE_BUILD_MAT_CAPTURE=OFF \
+            -DFETCH_GUI=OFF \
+            -DFETCH_DRIVER_DEPS=OFF \
+            -DDRIVER_DEPS_REQUIRED=OFF
+
+      - name: Build ARM64 binaries
+        shell: msys2 {0}
+        run: |
+          set -euxo pipefail
+          ninja -C build-arm64 sunshine sunshinesvc dxgi-info audio-info qiin-tabtip alkaidlab_pyrowave_probe
+          llvm-readobj --file-headers build-arm64/sunshine.exe | grep -i 'ARM64'
+          llvm-readobj --file-headers build-arm64/tools/sunshinesvc.exe | grep -i 'ARM64'
+
+      - name: Stage portable ARM64 core and runtime DLLs
+        shell: msys2 {0}
+        run: |
+          set -euxo pipefail
+          stage=dist/Sunshine-Foundation-Windows-ARM64
+          mkdir -p "$stage/tools" "$stage/assets" "$stage/drivers"
+
+          cp build-arm64/sunshine.exe "$stage/"
+          for t in sunshinesvc.exe dxgi-info.exe audio-info.exe qiin-tabtip.exe alkaidlab_pyrowave_probe.exe; do
+            cp "build-arm64/tools/$t" "$stage/tools/"
+          done
+
+          # Stage common + windows assets + built Web UI + shaders
+          cp -r src_assets/common/assets/. "$stage/assets/"
+          rm -rf "$stage/assets/web"
+          cp -r src_assets/windows/assets/. "$stage/assets/"
+          cp -r build-arm64/assets/. "$stage/assets/"
+          cp LICENSE NOTICE README-WOA-ARM64.md "$stage/"
+          cp scripts/woa/install-signed-arm64-drivers.ps1 "$stage/drivers/"
+
+          minhook_dll="$(find build-arm64/_deps -type f -name 'minhook-detours.ARM64.Release.dll' -print -quit)"
+          if [[ -z "$minhook_dll" || ! -f "$minhook_dll" ]]; then
+            echo "Missing ARM64 MinHook runtime DLL" >&2
+            exit 1
+          fi
+          cp "$minhook_dll" "$stage/"
+
+          # Resolve recursive DLL imports from /clangarm64/bin without executing DLLs
+          for pass in {1..25}; do
+            added=0
+            for binary in "$stage"/*.exe "$stage"/*.dll "$stage"/tools/*.exe "$stage"/tools/*.dll; do
+              [[ -f "$binary" ]] || continue
+              while IFS= read -r name; do
+                [[ -n "$name" ]] || continue
+                [[ -f "$stage/$name" ]] && continue
+                source="/clangarm64/bin/$name"
+                if [[ -f "$source" ]]; then
+                  cp "$source" "$stage/"
+                  echo "Bundled runtime: $name (from ${binary##*/})"
+                  ((added+=1))
+                fi
+              done < <(llvm-readobj --coff-imports "$binary" |
+                awk '/^[[:space:]]*Name:[[:space:]]+/ {print $2}')
+            done
+            echo "Static PE dependency pass $pass: added $added"
+            if ((added == 0)); then break; fi
+            if ((pass == 25)); then
+              echo "Static PE dependency closure did not converge" >&2
+              exit 1
+            fi
+          done
+
+          # Runtime-loaded dependencies (e.g. OpenSSL zlib1.dll)
+          for name in zlib1.dll libssh2-1.dll libidn2-0.dll; do
+            source="/clangarm64/bin/$name"
+            if [[ -f "$source" && ! -f "$stage/$name" ]]; then
+              cp "$source" "$stage/"
+            fi
+          done
+
+      - name: Verify ARM64 PE architecture and clean-PATH startup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python scripts/check-arm64-pe.py dist/Sunshine-Foundation-Windows-ARM64
+          if ($LASTEXITCODE -ne 0) { throw 'PE architecture check failed' }
+          $stage = (Resolve-Path 'dist/Sunshine-Foundation-Windows-ARM64').Path
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\Wbem"
+          $proc = Start-Process -FilePath (Join-Path $stage 'sunshine.exe') -ArgumentList '--version' -WorkingDirectory $stage -NoNewWindow -PassThru
+          if (-not $proc.WaitForExit(30000)) {
+            $proc.Kill()
+            throw 'sunshine.exe --version timed out'
+          }
+          $proc.Refresh()
+          if ($proc.ExitCode -ne 0) {
+            throw "sunshine.exe --version failed with exit code $($proc.ExitCode)"
+          }
+          Write-Host 'PASS: ARM64 core starts cleanly under System32-only PATH.'
+
+      - name: Upload ARM64 core artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: core-arm64
+          path: dist/Sunshine-Foundation-Windows-ARM64
+          if-no-files-found: error
+          retention-days: 7
+
+  build-gui-arm64:
+    name: Build Native ARM64 Desktop GUI
+    runs-on: windows-11-arm
+    timeout-minutes: 180
+    steps:
+      - name: Configure git line endings and long paths
+        shell: pwsh
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - name: Initialize pinned Foundation Panel submodule
+        shell: pwsh
+        run: |
+          git -c core.longpaths=true submodule update --init --depth 1 src_assets/common/sunshine-control-panel
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to checkout Panel submodule' }
+          python scripts/arm64_gui_compat_patch.py src_assets/common/sunshine-control-panel
+          if ($LASTEXITCODE -ne 0) { throw 'ARM64 updater guard patch failed' }
+
+      - name: Configure Visual Studio ARM64 toolchain
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: arm64
+
+      - name: Setup Node.js 24 for Panel
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.x'
+          cache: npm
+          cache-dependency-path: src_assets/common/sunshine-control-panel/package-lock.json
+
+      - name: Setup Rust aarch64-pc-windows-msvc
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-pc-windows-msvc
+
+      - name: Build Panel frontend, native plugin, and Tauri binary
+        working-directory: src_assets/common/sunshine-control-panel
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          npm ci --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { throw 'Panel npm ci failed' }
+          npm run build:renderer
+          if ($LASTEXITCODE -ne 0) { throw 'Panel renderer build failed' }
+          ./scripts/build-native-plugins.ps1 -Configuration Release -Target aarch64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'ARM64 stylus plugin build failed' }
+          cargo build --locked --manifest-path src-tauri/Cargo.toml --release --target aarch64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'ARM64 Tauri build failed' }
+
+      - name: Package and verify ARM64 GUI bundle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $gui = 'src_assets/common/sunshine-control-panel'
+          $dir = Join-Path $gui 'src-tauri/target/aarch64-pc-windows-msvc/release'
+          & (Join-Path $gui 'scripts/package-gui-bundle.ps1') -SourceDirectory $dir -OutputPath 'dist/gui/sunshine-gui-windows-arm64.zip'
+          New-Item -ItemType Directory -Force dist/gui/check | Out-Null
+          Expand-Archive -LiteralPath 'dist/gui/sunshine-gui-windows-arm64.zip' -DestinationPath dist/gui/check -Force
+          python scripts/check-arm64-pe.py dist/gui/check
+          if ($LASTEXITCODE -ne 0) { throw 'Non-ARM64 GUI binary found' }
+          Remove-Item dist/gui/check -Recurse -Force
+
+      - name: Upload ARM64 GUI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gui-arm64
+          path: dist/gui/sunshine-gui-windows-arm64.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  package-and-release:
+    name: Package & Publish GitHub Release
+    needs: [build-core-arm64, build-gui-arm64]
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    steps:
+      - name: Checkout verification scripts
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+          sparse-checkout: scripts/check-arm64-pe.py
+
+      - name: Download Core and GUI artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Assemble combined portable archive and checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = '${{ inputs.release_tag }}'
+          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = 'v2026.1206-arm64' }
+          $stage = Join-Path (Get-Location).Path 'stage/Sunshine-Foundation-Windows-ARM64'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item -Path 'artifacts/core-arm64/*' -Destination $stage -Recurse -Force
+
+          $guiDir = Join-Path $stage 'assets/gui'
+          New-Item -ItemType Directory -Force -Path $guiDir | Out-Null
+          $guiZip = 'artifacts/gui-arm64/sunshine-gui-windows-arm64.zip'
+          Expand-Archive -LiteralPath $guiZip -DestinationPath $guiDir -Force
+
+          python scripts/check-arm64-pe.py $stage
+          if ($LASTEXITCODE -ne 0) { throw 'Combined package contains non-ARM64 binaries' }
+
+          New-Item -ItemType Directory -Force -Path 'release' | Out-Null
+          $portableName = "Sunshine-Foundation-$tag-Windows-ARM64-Portable.zip"
+          $portablePath = Join-Path (Get-Location).Path "release/$portableName"
+          Compress-Archive -Path $stage -DestinationPath $portablePath -CompressionLevel Optimal -Force
+          Copy-Item -LiteralPath $guiZip -Destination 'release/sunshine-gui-windows-arm64.zip' -Force
+
+          $sums = Get-ChildItem -LiteralPath 'release' -File | Sort-Object Name | ForEach-Object {
+            $h = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $($_.Name)"
+          }
+          $sums | Set-Content -LiteralPath 'release/SHA256SUMS.txt' -Encoding UTF8
+          "RELEASE_TAG=$tag" >> $env:GITHUB_ENV
+          "PORTABLE_NAME=$portableName" >> $env:GITHUB_ENV
+
+      - name: Upload combined portable archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: foundation-sunshine-windows-arm64-portable
+          path: release/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: ${{ github.event_name == 'push' || inputs.publish_release != false }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: "Foundation Sunshine Windows ARM64 (${{ env.RELEASE_TAG }})"
+          prerelease: true
+          generate_release_notes: false
+          files: |
+            release/${{ env.PORTABLE_NAME }}
+            release/sunshine-gui-windows-arm64.zip
+            release/SHA256SUMS.txt
+          body: |
+            基于 `AlkaidLab/foundation-sunshine` 最新主干 (`v2026.1206`) 原生编译的 **Windows on ARM64 (骁龙 X Elite / Adreno X1)** 便携整合版（内含原生 `sunshine.exe` + 原生 Tauri 控制面板 `assets/gui/sunshine-gui.exe`）。
+
+            ### 核心特性
+            - **全原生 ARM64 (PE `0xAA64`)**：主程序、辅助工具、`foundation-panel` 控制面板及插件均为原生编译，不走 Prism 转译。
+            - **高通硬编开箱即用**：内置 `Native MFT (mf_native)`（含高通 `CameraRecord` CFR 防丢帧修复）与 FFmpeg `Media Foundation`，默认自动优先探测并启用硬件编码（支持 H.264 / HEVC SDR）。
+            - **同步最新上游特性**：包含串流隐私屏（自动熄屏/隐私海报）、IPv6 直连、目录映射共享、Web UI 编码器切换卡片等全部 12 月更新。
+            - **安全驱动助手**：内置 `drivers/install-signed-arm64-drivers.ps1`，支持一键验证并安装官方原厂签名的 `ViGEmBus` 与 `usbip-win2` ARM64 驱动，无需关闭安全启动或开启测试签名。
+
+            ### 使用提示
+            1. 解压压缩包后，先直接运行 `sunshine.exe`（请勿运行针对 x64 的 `install_portable.bat`）。
+            2. 再运行 `assets\gui\sunshine-gui.exe` 打开桌面控制面板（需要系统带有 Edge WebView2 Runtime）。
+            3. 如需虚拟显示器且不想开启测试签名，可额外安装带 ARM64 签名的 [Virtual-Display-Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases)。

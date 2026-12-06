@@ -1,8 +1,6 @@
 name: Web package size
 
 on:
-  push:
-    branches: [perf/web-package-size]
   workflow_dispatch:
 
 permissions:
