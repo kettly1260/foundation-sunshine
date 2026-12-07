@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+
 // local includes
 #include "src/display_device/settings.h"
 

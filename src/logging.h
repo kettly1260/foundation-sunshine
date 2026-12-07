@@ -4,6 +4,8 @@
  */
 #pragma once
 
+#include <memory>
+
 // lib includes
 #include <boost/log/common.hpp>
 

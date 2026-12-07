@@ -187,13 +187,14 @@ jobs:
             added=0
             for binary in "$stage"/*.exe "$stage"/*.dll "$stage"/tools/*.exe "$stage"/tools/*.dll; do
               [[ -f "$binary" ]] || continue
+              bindir="${binary%/*}"
               while IFS= read -r name; do
                 [[ -n "$name" ]] || continue
-                [[ -f "$stage/$name" ]] && continue
+                [[ -f "$bindir/$name" ]] && continue
                 source="/clangarm64/bin/$name"
                 if [[ -f "$source" ]]; then
-                  cp "$source" "$stage/"
-                  echo "Bundled runtime: $name (from ${binary##*/})"
+                  cp "$source" "$bindir/"
+                  echo "Bundled runtime: $name -> $bindir (from ${binary##*/})"
                   ((added+=1))
                 fi
               done < <(llvm-readobj --coff-imports "$binary" |

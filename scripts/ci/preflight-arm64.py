@@ -309,7 +309,73 @@ def stage_cpp(ctx: CheckContext) -> None:
             if m_td and "(" not in m_td.group(1):
                 aliases.setdefault(m_td.group(2), set()).add(m_td.group(1).strip())
 
+    cleaned_by_rel = {rel: "\n".join(line for _, line in joined) for _, rel, joined in parsed_files}
+    path_by_rel = {rel: path.resolve() for path, rel, _ in parsed_files}
+    sys_inc_by_rel: dict[str, set[str]] = {}
+    loc_deps_by_rel: dict[str, list[str]] = {}
+    root_resolved = ROOT.resolve()
+    for rel, txt in cleaned_by_rel.items():
+        sys_inc_by_rel[rel] = set(re.findall(r"#\s*include\s*<([^>]+)>", txt))
+        deps: list[str] = []
+        p_res = path_by_rel[rel]
+        for loc in re.findall(r'#\s*include\s*"([^"]+)"', txt):
+            for cand in ((p_res.parent / loc).resolve(), (root_resolved / loc).resolve()):
+                if cand.is_file():
+                    try:
+                        crel = cand.relative_to(root_resolved).as_posix()
+                    except ValueError:
+                        break
+                    if crel in cleaned_by_rel:
+                        deps.append(crel)
+                    break
+        loc_deps_by_rel[rel] = deps
+
+    transitive_cache: dict[str, set[str]] = {}
+
+    def get_transitive_sys_includes(rel_key: str) -> set[str]:
+        if rel_key in transitive_cache:
+            return transitive_cache[rel_key]
+        seen_rels: set[str] = {rel_key}
+        queue = [rel_key]
+        res: set[str] = set()
+        while queue:
+            cur = queue.pop()
+            res |= sys_inc_by_rel.get(cur, set())
+            for dep in loc_deps_by_rel.get(cur, ()):
+                if dep not in seen_rels:
+                    seen_rels.add(dep)
+                    queue.append(dep)
+        transitive_cache[rel_key] = res
+        return res
+
+    std_hdr_checks = [
+        ("std::vector", "vector", re.compile(r"\bstd::vector\s*<")),
+        ("std::optional", "optional", re.compile(r"\bstd::optional\s*<")),
+        ("std::variant", "variant", re.compile(r"\bstd::variant\s*<")),
+        ("std::array", "array", re.compile(r"\bstd::array\s*<")),
+        ("std::deque", "deque", re.compile(r"\bstd::deque\s*<")),
+        ("std::map", "map", re.compile(r"\bstd::(?:multi)?map\s*<")),
+        ("std::unordered_map", "unordered_map", re.compile(r"\bstd::unordered_(?:multi)?map\s*<")),
+        ("std::set", "set", re.compile(r"\bstd::(?:multi)?set\s*<")),
+        ("std::unordered_set", "unordered_set", re.compile(r"\bstd::unordered_(?:multi)?set\s*<")),
+        ("std::function", "functional", re.compile(r"\bstd::function\s*<")),
+        ("std::shared_ptr/unique_ptr/weak_ptr", "memory", re.compile(r"\bstd::(?:shared_ptr|unique_ptr|weak_ptr)\s*<")),
+        ("std::mutex", "mutex", re.compile(r"\bstd::(?:recursive_)?mutex\b")),
+        ("std::shared_mutex", "shared_mutex", re.compile(r"\bstd::shared_mutex\b")),
+        ("std::atomic", "atomic", re.compile(r"\bstd::atomic\b")),
+        ("std::thread", "thread", re.compile(r"\bstd::(?:j)?thread\b")),
+        ("std::condition_variable", "condition_variable", re.compile(r"\bstd::condition_variable\b")),
+        ("std::filesystem", "filesystem", re.compile(r"\bstd::filesystem::")),
+        ("std::span", "span", re.compile(r"\bstd::span\s*<")),
+    ]
+
     for _, rel, joined in parsed_files:
+        if not rel.endswith(".inc"):
+            txt = cleaned_by_rel[rel]
+            incs = get_transitive_sys_includes(rel)
+            missing = [f"{lbl} (<{hdr}>)" for lbl, hdr, pat in std_hdr_checks if hdr not in incs and pat.search(txt)]
+            if missing:
+                ctx.fail(stage, f"{rel}: uses standard library symbol without direct/project-transitive include: {', '.join(missing)}")
         # Stack entries: (kind: 'x86' | 'arm64' | 'other', in_else: bool)
         stack: list[list[str | bool]] = []
         for line_no, line in joined:

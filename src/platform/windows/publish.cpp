@@ -22,6 +22,8 @@
 
 #include <string_view>
 
+using namespace std::literals;
+
 #define _FN(x, ret, args)    \
   typedef ret(*x##_fn) args; \
   static x##_fn x
