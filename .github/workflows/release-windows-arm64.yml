@@ -149,7 +149,7 @@ jobs:
         run: |
           set -euxo pipefail
           if ! ninja -k 20 -C build-arm64 sunshine sunshinesvc dxgi-info audio-info qiin-tabtip alkaidlab_pyrowave_probe 2>&1 | tee build-core.log; then
-            grep -E 'error:|fatal:|FAILED:|undefined symbol|ld\.lld:' build-core.log | head -n 10 | sed 's/^/::error::/' || true
+            grep -E 'error:|fatal:|undefined symbol|ld\.lld:' build-core.log | head -n 10 | sed 's/^/::error::/' || true
             exit 1
           fi
           llvm-readobj --file-headers build-arm64/sunshine.exe | grep -i 'ARM64'

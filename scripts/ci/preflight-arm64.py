@@ -244,26 +244,72 @@ def stage_cmake(ctx: CheckContext) -> None:
             ctx.fail(stage, f"Ninja target '{target}' has no add_executable({target} ...) definition")
 
 
+def extract_atomic_types(line: str) -> list[str]:
+    types: list[str] = []
+    for m in re.finditer(r"\bstd::atomic\s*<", line):
+        depth = 1
+        i = m.end()
+        start = i
+        while i < len(line) and depth > 0:
+            ch = line[i]
+            if ch == "<":
+                depth += 1
+            elif ch == ">":
+                depth -= 1
+                if depth == 0:
+                    types.append(line[start:i].strip())
+                    break
+            i += 1
+    return types
+
+
+def expand_type_aliases(type_expr: str, aliases: dict[str, set[str]], seen: set[str] | None = None) -> str:
+    seen = set() if seen is None else set(seen)
+    expanded = [type_expr]
+    for tok in re.findall(r"[A-Za-z_]\w*", type_expr):
+        if tok in aliases and tok not in seen:
+            seen.add(tok)
+            for rhs in sorted(aliases[tok]):
+                expanded.append(rhs)
+                expanded.append(expand_type_aliases(rhs, aliases, seen))
+    return " ".join(expanded)
+
+
 def stage_cpp(ctx: CheckContext) -> None:
     stage = "Stage 3: C++ ARM64 & libc++"
     re_reg = re.compile(r"(?:\.|->)\s*(?:Rip|Rsp|Rbp|Eip|Esp)\b")
     re_simd_hdr = re.compile(r"#\s*include\s*<(?:immintrin|emmintrin|xmmintrin|smmintrin|avxintrin|cpuid)\.h>")
     re_simd_call = re.compile(r"\b(?:_mm_[a-z0-9_]+|_mm256_[a-z0-9_]+|__cpuid)\s*\(")
-    re_atomic_sp = re.compile(r"std::atomic\s*<\s*(?:std::)?(?:shared_ptr|weak_ptr)\b")
+    re_non_triv_atomic = re.compile(r"\b(?:std::)?(?:shared_ptr|weak_ptr|unique_ptr|string|vector|optional)\b")
     re_atomic_free = re.compile(r"\bstd::atomic_(?:load|store|exchange|compare_exchange_weak|compare_exchange_strong)(?:_explicit)?\s*\(")
     re_tostr_epoch = re.compile(r"std::to_string\s*\([^;\n]*\.time_since_epoch\(\)\.count\(\)\s*\)")
     re_raw_lwt_epoch = re.compile(r"last_write_time\([^;\n]*\)\.time_since_epoch\(\)\.count\(\)")
+    re_clock_cast = re.compile(r"\bclock_cast\s*<")
+    re_using_alias = re.compile(r"^\s*using\s+([A-Za-z_]\w*)\s*=\s*([^;]+);")
+    re_typedef_alias = re.compile(r"^\s*typedef\s+(.+?)\s+([A-Za-z_]\w*)\s*;")
 
-    scan_files = []
+    scan_files: list[Path] = []
     for base in (ROOT / "src", ROOT / "tools"):
         for ext in ("*.cpp", "*.h", "*.hpp", "*.inc"):
             scan_files.extend(base.rglob(ext))
+    scan_files = sorted(set(scan_files))
 
-    for path in sorted(set(scan_files)):
+    parsed_files: list[tuple[Path, str, list[tuple[int, str]]]] = []
+    aliases: dict[str, set[str]] = {}
+    for path in scan_files:
         rel = path.relative_to(ROOT).as_posix()
         cleaned = strip_c_comments_preserve_lines(read_text(path))
         joined = join_preprocessor_lines(cleaned.splitlines())
+        parsed_files.append((path, rel, joined))
+        for _, line in joined:
+            m_using = re_using_alias.match(line)
+            if m_using:
+                aliases.setdefault(m_using.group(1), set()).add(m_using.group(2).strip())
+            m_td = re_typedef_alias.match(line)
+            if m_td and "(" not in m_td.group(1):
+                aliases.setdefault(m_td.group(2), set()).add(m_td.group(1).strip())
 
+    for _, rel, joined in parsed_files:
         # Stack entries: (kind: 'x86' | 'arm64' | 'other', in_else: bool)
         stack: list[list[str | bool]] = []
         for line_no, line in joined:
@@ -305,14 +351,35 @@ def stage_cpp(ctx: CheckContext) -> None:
                 if re_simd_call.search(line):
                     ctx.fail(stage, f"{rel}:{line_no}: unguarded x86 intrinsic: {stripped}")
 
-            if re_atomic_sp.search(line):
-                ctx.fail(stage, f"{rel}:{line_no}: std::atomic<shared_ptr/weak_ptr> breaks libc++: {stripped}")
+            for atomic_inner in extract_atomic_types(line):
+                resolved = expand_type_aliases(atomic_inner, aliases)
+                if re_non_triv_atomic.search(resolved):
+                    ctx.fail(stage, f"{rel}:{line_no}: std::atomic<{atomic_inner}> wraps non-trivially-copyable type (breaks libc++): {stripped}")
             if re_atomic_free.search(line):
                 ctx.fail(stage, f"{rel}:{line_no}: deprecated std::atomic_* free function on shared_ptr: {stripped}")
             if re_tostr_epoch.search(line) and "duration_cast<" not in line and "static_cast<" not in line:
                 ctx.fail(stage, f"{rel}:{line_no}: uncast time_since_epoch().count() in std::to_string (libc++ __int128 hazard): {stripped}")
             if re_raw_lwt_epoch.search(line) and "duration_cast<" not in line and "static_cast<" not in line:
                 ctx.fail(stage, f"{rel}:{line_no}: uncast last_write_time().time_since_epoch().count() (libc++ __int128 hazard): {stripped}")
+            if re_clock_cast.search(line):
+                ctx.fail(stage, f"{rel}:{line_no}: std::chrono::clock_cast unsupported under MSYS2 libc++: {stripped}")
+
+    publish_cpp = read_text(ROOT / "src/platform/windows/publish.cpp")
+    if re.search(r"L##\w+##sv", publish_cpp):
+        ctx.fail(stage, "src/platform/windows/publish.cpp: L##...##sv wide/narrow token-pasting breaks Clang C++23")
+    mingw_stack: list[bool] = []
+    for line_no, line in enumerate(strip_c_comments_preserve_lines(publish_cpp).splitlines(), 1):
+        s = line.strip()
+        if s.startswith("#"):
+            if re.match(r"^#\s*ifndef\s+__MINGW32__\b", s) or re.match(r"^#\s*if\s+!defined\(\s*__MINGW32__\s*\)", s):
+                mingw_stack.append(True)
+            elif re.match(r"^#\s*(?:if|ifdef|ifndef)\b", s):
+                mingw_stack.append(False)
+            elif re.match(r"^#\s*endif\b", s) and mingw_stack:
+                mingw_stack.pop()
+            continue
+        if "DNS_SERVICE_REGISTER_COMPLETE" in s and not any(mingw_stack):
+            ctx.fail(stage, f"src/platform/windows/publish.cpp:{line_no}: DNS_SERVICE_REGISTER_COMPLETE must stay inside #ifndef __MINGW32__")
 
     audio_cpp = read_text(ROOT / "src/platform/windows/audio.cpp")
     if not re.search(r"#ifdef STEAM_DRIVER_SUBDIR[\s\S]*?STEAM_AUDIO_DRIVER_PATH", audio_cpp):

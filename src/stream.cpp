@@ -477,6 +477,23 @@ namespace stream {
   using av_session_id_t = std::variant<asio::ip::address, std::string>;  // IP address or SS-Ping-Payload from RTSP handshake
   using message_queue_t = std::shared_ptr<safe::queue_t<std::pair<udp::endpoint, std::string>>>;
   using endpoint_refresh_ptr = std::shared_ptr<endpoint_refresh_t>;
+
+  struct atomic_endpoint_refresh_t {
+    mutable std::mutex mutex;
+    endpoint_refresh_ptr ptr {};
+
+    endpoint_refresh_ptr
+    load(std::memory_order = std::memory_order_seq_cst) const {
+      std::lock_guard lg { mutex };
+      return ptr;
+    }
+
+    void
+    store(endpoint_refresh_ptr desired, std::memory_order = std::memory_order_seq_cst) {
+      std::lock_guard lg { mutex };
+      ptr = std::move(desired);
+    }
+  };
   using message_queue_queue_t = std::shared_ptr<safe::queue_t<std::tuple<socket_e, av_session_id_t, message_queue_t, endpoint_refresh_ptr>>>;
 
   // return bytes written on success
@@ -698,7 +715,7 @@ namespace stream {
       safe::mail_raw_t::event_t<video::dynamic_param_t> dynamic_param_change_events;  // 新增：动态参数调整事件
 
       std::unique_ptr<platf::deinit_t> qos;
-      std::atomic<endpoint_refresh_ptr> endpoint_refresh { nullptr };
+      atomic_endpoint_refresh_t endpoint_refresh {};
     } video;
 
     struct {
@@ -721,7 +738,7 @@ namespace stream {
 
       bool enable_mic;
       bool mic_registered { false };
-      std::atomic<endpoint_refresh_ptr> endpoint_refresh { nullptr };
+      atomic_endpoint_refresh_t endpoint_refresh {};
     } audio;
 
     struct {

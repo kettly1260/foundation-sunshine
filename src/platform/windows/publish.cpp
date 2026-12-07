@@ -20,14 +20,14 @@
 #include "src/platform/common.h"
 #include "src/thread_safe.h"
 
+#include <string_view>
+
 #define _FN(x, ret, args)    \
   typedef ret(*x##_fn) args; \
   static x##_fn x
 
-using namespace std::literals;
-
-#define __SV(quote) L##quote##sv
-#define SV(quote) __SV(quote)
+#define __WIDEN(quote) L##quote
+#define WIDEN(quote) __WIDEN(quote)
 
 extern "C" {
 #ifndef __MINGW32__
@@ -38,7 +38,7 @@ constexpr auto DNS_QUERY_RESULTS_VERSION1 = 0x1;
 
 #define SERVICE_DOMAIN "local"
 
-constexpr auto SERVICE_TYPE_DOMAIN = SV(SERVICE_TYPE "." SERVICE_DOMAIN);
+constexpr std::wstring_view SERVICE_TYPE_DOMAIN = WIDEN(SERVICE_TYPE) L"." WIDEN(SERVICE_DOMAIN);
 
 #ifndef __MINGW32__
 typedef struct _DNS_SERVICE_INSTANCE {
@@ -60,7 +60,6 @@ typedef struct _DNS_SERVICE_INSTANCE {
 
   DWORD dwInterfaceIndex;
 } DNS_SERVICE_INSTANCE, *PDNS_SERVICE_INSTANCE;
-#endif
 
 typedef VOID WINAPI
 DNS_SERVICE_REGISTER_COMPLETE(
@@ -69,8 +68,6 @@ DNS_SERVICE_REGISTER_COMPLETE(
   _In_ PDNS_SERVICE_INSTANCE pInstance);
 
 typedef DNS_SERVICE_REGISTER_COMPLETE *PDNS_SERVICE_REGISTER_COMPLETE;
-
-#ifndef __MINGW32__
 typedef struct _DNS_SERVICE_CANCEL {
   PVOID reserved;
 } DNS_SERVICE_CANCEL, *PDNS_SERVICE_CANCEL;
