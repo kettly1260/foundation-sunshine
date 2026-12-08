@@ -696,6 +696,9 @@ def stage_webui_and_scripts(ctx: CheckContext) -> None:
         patched_v = (z_tmp / "ZakoVDD/ZakoVDD.vcxproj").read_text(encoding="utf-8")
         if patched_v.count("Debug|ARM64") != 5 or patched_v.count("Release|ARM64") != 5:
             ctx.fail(stage, "apply_zako_vdd_arm64_patch.py did not emit 5 Debug|ARM64 and 5 Release|ARM64 blocks")
+        consumer_bat = (tools_root / "edid_test" / "build_consumer.bat").read_text(encoding="utf-8")
+        if "vcvarsall.bat" not in consumer_bat or "else (" in consumer_bat:
+            ctx.fail(stage, "apply_zako_vdd_arm64_patch.py emitted broken cmd.exe if/else in build_consumer.bat")
 
 
 def main() -> int:
