@@ -171,7 +171,9 @@ def stage_workflows(ctx: CheckContext) -> None:
         "scripts/ci/foundation-ui.sha",
         "scripts/check-arm64-pe.py",
         "scripts/arm64_gui_compat_patch.py",
+        "scripts/vdd/apply_zako_vdd_arm64_patch.py",
         "scripts/woa/install-signed-arm64-drivers.ps1",
+        "src_assets/windows/misc/vdd/vdd-device-helper.ps1",
         "README-WOA-ARM64.md",
         ".node-version",
     ]
@@ -183,9 +185,11 @@ def stage_workflows(ctx: CheckContext) -> None:
         ".github/workflows/release-windows-arm64.yml",
         "scripts/check-arm64-pe.py",
         "scripts/arm64_gui_compat_patch.py",
+        "scripts/vdd/apply_zako_vdd_arm64_patch.py",
         "scripts/ci/init-submodules.sh",
         "scripts/ci/preflight-arm64.py",
         "scripts/woa/install-signed-arm64-drivers.ps1",
+        "src_assets/windows/misc/vdd/vdd-device-helper.ps1",
         "README-WOA-ARM64.md",
     ]
     for rel in lf_checked:
@@ -223,7 +227,13 @@ def stage_cmake(ctx: CheckContext) -> None:
     if "aarch64-pc-windows-msvc/release" not in pkg_common:
         ctx.fail(stage, "cmake/packaging/common.cmake lacks aarch64-pc-windows-msvc/release in _candidate_gui_dirs")
 
+    fetch_drv = read_text(ROOT / "cmake/packaging/FetchDriverDeps.cmake")
+    if "zakovdd-arm64.zip" not in fetch_drv or "_nefcon_arch" not in fetch_drv or '"ARM64"' not in fetch_drv:
+        ctx.fail(stage, "cmake/packaging/FetchDriverDeps.cmake lacks ARM64 zakovdd-arm64.zip or ARM64 nefconw.exe selection")
+
     wf_text = read_text(ROOT / ".github/workflows/release-windows-arm64.yml")
+    if "build-vdd-arm64" not in wf_text or "needs: [build-core-arm64, build-gui-arm64, build-vdd-arm64]" not in wf_text:
+        ctx.fail(stage, "release-windows-arm64.yml must wire build-vdd-arm64 into package-and-release")
     if "-DSUNSHINE_ENABLE_TRAY=ON" in wf_text and "-DSUNSHINE_REQUIRE_TRAY=OFF" in wf_text and "-DFETCH_GUI=OFF" in wf_text:
         if not re.search(r"if\(SUNSHINE_ENABLE_TRAY AND NOT SUNSHINE_ENABLE_LEGACY_TRAY AND SUNSHINE_REQUIRE_TRAY\)", pkg_common):
             ctx.fail(stage, "cmake/packaging/common.cmake fails configure when ENABLE_TRAY=ON and REQUIRE_TRAY=OFF")
@@ -602,12 +612,17 @@ def stage_webui_and_scripts(ctx: CheckContext) -> None:
     for rel in (
         "scripts/check-arm64-pe.py",
         "scripts/arm64_gui_compat_patch.py",
+        "scripts/vdd/apply_zako_vdd_arm64_patch.py",
         "scripts/ci/preflight-arm64.py",
     ):
         try:
             py_compile.compile(str(ROOT / rel), doraise=True)
         except py_compile.PyCompileError as exc:
             ctx.fail(stage, f"{rel}: syntax error: {exc}")
+
+    vdd_helper = read_text(ROOT / "src_assets/windows/misc/vdd/vdd-device-helper.ps1")
+    if "TrustedPublisher" not in vdd_helper:
+        ctx.fail(stage, "src_assets/windows/misc/vdd/vdd-device-helper.ps1 must import ZakoVDD.cer into TrustedPublisher")
 
 
 def main() -> int:

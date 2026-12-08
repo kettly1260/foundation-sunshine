@@ -697,6 +697,10 @@ function Add-VddDriverPackage([object] $Payload) {
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to import the VDD certificate (exit code $LASTEXITCODE)."
     }
+    & (Join-Path $env:SystemRoot 'System32\certutil.exe') -addstore -f TrustedPublisher $certificate
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to import the VDD certificate into TrustedPublisher (exit code $LASTEXITCODE)."
+    }
 
     Write-Output 'Staging VDD driver package...'
     & (Join-Path $env:SystemRoot 'System32\pnputil.exe') /add-driver $inf

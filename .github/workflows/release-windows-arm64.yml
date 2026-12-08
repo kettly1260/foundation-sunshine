@@ -324,9 +324,256 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  build-vdd-arm64:
+    name: Build & Sign Native ARM64 ZakoVDD
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - name: Checkout Sunshine scripts
+        uses: actions/checkout@v7
+        with:
+          submodules: false
+          sparse-checkout: |
+            scripts/vdd
+            scripts/check-arm64-pe.py
+            src_assets/windows/misc/vdd
+
+      - name: Checkout pinned upstream qiin2333/zako-vdd v0.18.2
+        uses: actions/checkout@v7
+        with:
+          repository: qiin2333/zako-vdd
+          ref: abadb3ae0a802694f6095893df4c8826a5b9d0e0
+          path: zako-vdd
+          submodules: false
+
+      - name: Verify upstream source and apply ARM64 build patch
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $actual = (git -C zako-vdd rev-parse HEAD).Trim()
+          if ($actual -ne 'abadb3ae0a802694f6095893df4c8826a5b9d0e0') {
+            throw "Unexpected qiin2333/zako-vdd commit: $actual"
+          }
+          python scripts/vdd/apply_zako_vdd_arm64_patch.py zako-vdd
+          if ($LASTEXITCODE -ne 0) { throw 'ZakoVDD ARM64 patch failed' }
+
+      - name: Configure Visual Studio 2022 MSBuild
+        uses: microsoft/setup-msbuild@v2
+        with:
+          vs-version: '[17.0,18.0)'
+
+      - name: Install Windows Driver Kit if missing
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tasks = Get-ChildItem 'C:\Program Files*\Windows Kits\10\build\*\bin\Microsoft.DriverKit.Build.Tasks.17.0.dll' -ErrorAction SilentlyContinue
+          $wdf = Get-ChildItem 'C:\Program Files*\Windows Kits\10\Include\*\wdf' -ErrorAction SilentlyContinue
+          if (-not $tasks -or -not $wdf) {
+            Write-Host 'Installing official WDK in ephemeral CI runner...'
+            $setup = Join-Path $env:TEMP 'wdksetup.exe'
+            Invoke-WebRequest -Uri 'https://go.microsoft.com/fwlink/?linkid=2272234' -OutFile $setup -UseBasicParsing
+            $p = Start-Process -FilePath $setup -ArgumentList '/quiet', '/norestart', '/features', '+' -Wait -NoNewWindow -PassThru
+            if ($p.ExitCode -ne 0) { throw "WDK installer failed: $($p.ExitCode)" }
+          }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $installation = & $vswhere -products * -requires Microsoft.Component.MSBuild -version '[17.0,18.0)' -property installationPath -latest
+          if (-not $installation) { throw 'Visual Studio 2022 with MSBuild not found' }
+          $vsixInstaller = Join-Path $installation 'Common7\IDE\VSIXInstaller.exe'
+          $vsix = Get-ChildItem 'C:\Program Files*\Windows Kits\10\Vsix\*\WDK.vsix' -Recurse -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $vsix) { throw 'WDK VS integration VSIX not found' }
+          $p = Start-Process -FilePath $vsixInstaller -ArgumentList '/q', $vsix.FullName -Wait -NoNewWindow -PassThru
+          Write-Host "WDK VSIX install exit code: $($p.ExitCode)"
+          $tasks = Get-ChildItem 'C:\Program Files*\Windows Kits\10\build\*\bin\Microsoft.DriverKit.Build.Tasks.17.0.dll' -ErrorAction SilentlyContinue
+          if (-not $tasks) { throw 'WDK MSBuild tasks missing after installation' }
+
+      - name: Build ARM64 ZakoVDD driver and tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          msbuild 'zako-vdd\ZakoVDD.sln' /m /p:Configuration=Release /p:Platform=ARM64 /p:SignMode=Off /p:RunCodeAnalysis=false /p:EnableCodeAnalysis=false /v:minimal
+          if ($LASTEXITCODE -ne 0) { throw "ZakoVDD ARM64 driver build failed ($LASTEXITCODE)" }
+          foreach ($tool in @(
+            'edid_test',
+            'mode_refresh_test',
+            'vulkan_hdr_policy_test',
+            'vulkan_hdr_probe',
+            'vulkan_hdr_bridge',
+            'vdd_command',
+            'desktop_hdr_capture',
+            'vdd_capture_test'
+          )) {
+            $bat = Join-Path (Get-Location).Path "zako-vdd\tools\$tool\build_consumer.bat"
+            Write-Host "==> Building ARM64 tool: $tool"
+            & cmd.exe /c "call `"$bat`" ARM64"
+            if ($LASTEXITCODE -ne 0) { throw "ARM64 build failed for tool $tool ($LASTEXITCODE)" }
+          }
+
+      - name: Sign ARM64 ZakoVDD, generate catalog, and bundle ARM64 nefcon
+        shell: pwsh
+        env:
+          SIGNING_CERT_PFX: ${{ secrets.SIGNING_CERT_PFX }}
+          SIGNING_CERT_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path (Get-Location).Path 'dist\vdd-arm64'
+          $scriptsDir = Join-Path $stage 'scripts'
+          $driverRootDir = Join-Path $scriptsDir 'driver'
+          $latestDir = Join-Path $driverRootDir 'latest'
+          $vulkanDir = Join-Path $stage 'tools\vulkan_hdr'
+          New-Item -ItemType Directory -Force -Path $scriptsDir, $driverRootDir, $latestDir, $vulkanDir | Out-Null
+
+          $dll = Get-ChildItem -LiteralPath 'zako-vdd' -Recurse -File -Filter 'ZakoVDD.dll' |
+            Where-Object { $_.FullName -match '(?i)[\\/]ARM64[\\/]Release[\\/]' } |
+            Sort-Object { $_.FullName.Length } -Descending |
+            Select-Object -First 1
+          $inf = Get-ChildItem -LiteralPath 'zako-vdd' -Recurse -File -Filter 'ZakoVDD.inf' |
+            Where-Object { $_.FullName -match '(?i)[\\/]ARM64[\\/]Release[\\/]' } |
+            Sort-Object { $_.FullName.Length } -Descending |
+            Select-Object -First 1
+          if (-not $dll -or -not $inf) { throw 'Built ARM64 ZakoVDD.dll or ZakoVDD.inf not found' }
+
+          $infText = Get-Content -LiteralPath $inf.FullName -Raw
+          if ($infText -match '\$ARCH\$' -or $infText -match '\$UMDFVERSION\$' -or $infText -notmatch 'NTarm64') {
+            throw "Stamped ARM64 INF validation failed: $($inf.FullName)"
+          }
+
+          $stagedInf = Join-Path $latestDir 'ZakoVDD.inf'
+          $stagedDll = Join-Path $latestDir 'ZakoVDD.dll'
+          Copy-Item -LiteralPath $inf.FullName -Destination $stagedInf -Force
+          Copy-Item -LiteralPath $dll.FullName -Destination $stagedDll -Force
+
+          $kitBin = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Windows Kits\10\bin'
+          $stampinf = Get-ChildItem -LiteralPath $kitBin -Recurse -File -Filter 'stampinf.exe' |
+            Where-Object { $_.FullName -match '[\\/]x64[\\/]' } |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          $signtool = Get-ChildItem -LiteralPath $kitBin -Recurse -File -Filter 'signtool.exe' |
+            Where-Object { $_.FullName -match '[\\/]x64[\\/]' } |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          $inf2cat = Get-ChildItem -LiteralPath $kitBin -Recurse -File -Filter 'inf2cat.exe' |
+            Where-Object { $_.FullName -match '[\\/](x64|x86)[\\/]' } |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $stampinf -or -not $signtool -or -not $inf2cat) {
+            throw 'Required WDK tools (stampinf, signtool, inf2cat) not found'
+          }
+
+          $verDate = Get-Date -Format 'MM/dd/yyyy'
+          & $stampinf.FullName -f $stagedInf -d $verDate -v '100.0.18.2'
+          if ($LASTEXITCODE -ne 0) { throw "stampinf failed ($LASTEXITCODE)" }
+
+          $bridgeDll = 'zako-vdd\tools\vulkan_hdr_bridge\build\zako_vulkan_hdr_bridge.dll'
+          $bridgeJson = 'zako-vdd\tools\vulkan_hdr_bridge\build\VkLayer_zako_virtual_hdr.json'
+          $probeExe = 'zako-vdd\tools\vulkan_hdr_probe\build\vulkan_hdr_probe.exe'
+          Copy-Item -LiteralPath $bridgeDll -Destination (Join-Path $vulkanDir 'zako_vulkan_hdr_bridge.dll') -Force
+          Copy-Item -LiteralPath $bridgeJson -Destination (Join-Path $vulkanDir 'VkLayer_zako_virtual_hdr.json') -Force
+          Copy-Item -LiteralPath $probeExe -Destination (Join-Path $vulkanDir 'vulkan_hdr_probe.exe') -Force
+
+          $cert = $null
+          try {
+            if (-not [string]::IsNullOrWhiteSpace($env:SIGNING_CERT_PFX)) {
+              Write-Host 'Using repository SIGNING_CERT_PFX certificate secret.'
+              $pfxBytes = [Convert]::FromBase64String($env:SIGNING_CERT_PFX)
+              $pfxPath = Join-Path $env:TEMP 'zako_vdd_signing.pfx'
+              [IO.File]::WriteAllBytes($pfxPath, $pfxBytes)
+              try {
+                if ([string]::IsNullOrEmpty($env:SIGNING_CERT_PASSWORD)) {
+                  $cert = Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation 'Cert:\CurrentUser\My'
+                } else {
+                  $secPwd = ConvertTo-SecureString $env:SIGNING_CERT_PASSWORD -AsPlainText -Force
+                  $cert = Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation 'Cert:\CurrentUser\My' -Password $secPwd
+                }
+              }
+              finally {
+                Remove-Item -LiteralPath $pfxPath -Force -ErrorAction SilentlyContinue
+              }
+            } else {
+              Write-Host 'No SIGNING_CERT_PFX configured; creating 10-year self-signed UMDF code-signing cert in CurrentUser\My.'
+              $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Foundation Sunshine WoA ZakoVDD' -KeyUsage DigitalSignature -KeyExportPolicy NonExportable -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -CertStoreLocation 'Cert:\CurrentUser\My' -NotAfter (Get-Date).AddYears(10)
+            }
+            if (-not $cert -or -not $cert.HasPrivateKey) {
+              throw 'Signing certificate is missing a private key'
+            }
+
+            foreach ($peTarget in @(
+              $stagedDll,
+              (Join-Path $vulkanDir 'zako_vulkan_hdr_bridge.dll'),
+              (Join-Path $vulkanDir 'vulkan_hdr_probe.exe')
+            )) {
+              & $signtool.FullName sign /v /fd SHA256 /s My /sha1 $cert.Thumbprint $peTarget
+              if ($LASTEXITCODE -ne 0) { throw "signtool failed for $peTarget ($LASTEXITCODE)" }
+            }
+
+            $helpText = (& $inf2cat.FullName /? 2>&1 | Out-String)
+            $selectedOs = '10_RS4_ARM64'
+            foreach ($cand in @('10_NI_ARM64', '10_VB_ARM64', '10_RS5_ARM64', '10_RS4_ARM64', 'Server10_ARM64')) {
+              if ($helpText -match [regex]::Escape($cand)) {
+                $selectedOs = $cand
+                break
+              }
+            }
+            Write-Host "Running Inf2Cat with /os:$selectedOs"
+            & $inf2cat.FullName /driver:"$latestDir" /os:$selectedOs /verbose
+            if ($LASTEXITCODE -ne 0) { throw "inf2cat failed ($LASTEXITCODE)" }
+
+            $catFound = Get-ChildItem -LiteralPath $latestDir -File -Filter '*.cat' | Select-Object -First 1
+            if (-not $catFound) { throw 'Catalog file missing after inf2cat' }
+            $stagedCat = Join-Path $latestDir 'zakovdd.cat'
+            if ($catFound.Name -cne 'zakovdd.cat') {
+              $tmpCat = Join-Path $latestDir 'zakovdd.cat.tmp'
+              Move-Item -LiteralPath $catFound.FullName -Destination $tmpCat -Force
+              Move-Item -LiteralPath $tmpCat -Destination $stagedCat -Force
+            }
+
+            & $signtool.FullName sign /v /fd SHA256 /s My /sha1 $cert.Thumbprint $stagedCat
+            if ($LASTEXITCODE -ne 0) { throw "Catalog signing failed ($LASTEXITCODE)" }
+
+            Add-Type -AssemblyName 'System.Security.Cryptography.Pkcs'
+            $cms = [System.Security.Cryptography.Pkcs.SignedCms]::new()
+            $cms.Decode([IO.File]::ReadAllBytes($stagedCat))
+            $cms.CheckSignature($true)
+            if ($cms.SignerInfos.Count -ne 1 -or $cms.SignerInfos[0].Certificate.Thumbprint -ne $cert.Thumbprint) {
+              throw 'SignedCms verification mismatch on zakovdd.cat'
+            }
+
+            $stagedCer = Join-Path $latestDir 'ZakoVDD.cer'
+            Export-Certificate -Cert $cert -FilePath $stagedCer -Type CERT | Out-Null
+            Write-Host "Verified signed catalog & exported public cert ($($cert.Thumbprint))"
+          }
+          finally {
+            if ($cert) {
+              Remove-Item -LiteralPath ('Cert:\CurrentUser\My\' + $cert.Thumbprint) -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+          Copy-Item -LiteralPath 'src_assets\windows\misc\vdd\install-vdd.bat' -Destination $scriptsDir -Force
+          Copy-Item -LiteralPath 'src_assets\windows\misc\vdd\uninstall-vdd.bat' -Destination $scriptsDir -Force
+          Copy-Item -LiteralPath 'src_assets\windows\misc\vdd\vdd-device-helper.ps1' -Destination $scriptsDir -Force
+          Copy-Item -LiteralPath 'src_assets\windows\misc\vdd\driver\vdd_settings.xml' -Destination (Join-Path $driverRootDir 'vdd_settings.xml') -Force
+
+          $nefconZip = Join-Path $env:TEMP 'nefcon_v1.18.74.zip'
+          $nefconExtract = Join-Path $env:TEMP 'nefcon_extract'
+          Invoke-WebRequest -Uri 'https://github.com/nefarius/nefcon/releases/download/v1.18.74/nefcon_v1.18.74.zip' -OutFile $nefconZip -UseBasicParsing
+          $nefHash = (Get-FileHash -LiteralPath $nefconZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($nefHash -ne '625abcdea9e84577d094ab65a8542c9977eb50f2371d216961af01cf4901f172') {
+            throw "nefcon SHA-256 mismatch: $nefHash"
+          }
+          Expand-Archive -LiteralPath $nefconZip -DestinationPath $nefconExtract -Force
+          Copy-Item -LiteralPath (Join-Path $nefconExtract 'ARM64\nefconw.exe') -Destination (Join-Path $stage 'tools\nefconw.exe') -Force
+
+          python scripts/check-arm64-pe.py $stage
+          if ($LASTEXITCODE -ne 0) { throw 'Non-ARM64 PE binary found in VDD artifact' }
+
+      - name: Upload ARM64 VDD artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: vdd-arm64
+          path: dist/vdd-arm64
+          if-no-files-found: error
+          retention-days: 7
+
   package-and-release:
     name: Package & Publish GitHub Release
-    needs: [build-core-arm64, build-gui-arm64]
+    needs: [build-core-arm64, build-gui-arm64, build-vdd-arm64]
     runs-on: windows-11-arm
     timeout-minutes: 30
     steps:
@@ -336,7 +583,7 @@ jobs:
           submodules: false
           sparse-checkout: scripts/check-arm64-pe.py
 
-      - name: Download Core and GUI artifacts
+      - name: Download Core, GUI, and VDD artifacts
         uses: actions/download-artifact@v8
         with:
           path: artifacts
@@ -348,10 +595,11 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $tag = $env:INPUT_RELEASE_TAG
-          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = 'v2026.1206-arm64' }
+          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = 'v2026.1206.1-arm64' }
           $stage = Join-Path (Get-Location).Path 'stage/Sunshine-Foundation-Windows-ARM64'
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item -Path 'artifacts/core-arm64/*' -Destination $stage -Recurse -Force
+          Copy-Item -Path 'artifacts/vdd-arm64/*' -Destination $stage -Recurse -Force
 
           $guiDir = Join-Path $stage 'assets/gui'
           New-Item -ItemType Directory -Force -Path $guiDir | Out-Null
@@ -360,6 +608,12 @@ jobs:
 
           python scripts/check-arm64-pe.py $stage
           if ($LASTEXITCODE -ne 0) { throw 'Combined package contains non-ARM64 binaries' }
+
+          $probeOut = & cmd.exe /d /s /c "call `"$(Join-Path $stage 'scripts\install-vdd.bat')`" --probe-only" 2>&1 | Out-String
+          Write-Host $probeOut
+          if ($probeOut -notmatch 'VDD_PROBE_OK=1' -or $probeOut -notmatch 'BUNDLED_VDD_VERSION=100\.0\.18\.2') {
+            throw 'ARM64 ZakoVDD payload probe failed'
+          }
 
           New-Item -ItemType Directory -Force -Path 'release' | Out-Null
           $portableName = "Sunshine-Foundation-$tag-Windows-ARM64-Portable.zip"
@@ -396,15 +650,15 @@ jobs:
             release/sunshine-gui-windows-arm64.zip
             release/SHA256SUMS.txt
           body: |
-            基于 `AlkaidLab/foundation-sunshine` 最新主干 (`v2026.1206`) 原生编译的 **Windows on ARM64 (骁龙 X Elite / Adreno X1)** 便携整合版（内含原生 `sunshine.exe` + 原生 Tauri 控制面板 `assets/gui/sunshine-gui.exe`）。
+            基于 `AlkaidLab/foundation-sunshine` 最新主干 (`v2026.1206`) 原生编译的 **Windows on ARM64 (骁龙 X Elite / Adreno X1)** 便携整合版（内含原生 `sunshine.exe` + 原生 Tauri 控制面板 `assets/gui/sunshine-gui.exe` + 原生 ARM64 `ZakoVDD v0.18.2` 虚拟显示器）。
 
             ### 核心特性
-            - **全原生 ARM64 (PE `0xAA64`)**：主程序、辅助工具、`foundation-panel` 控制面板及插件均为原生编译，不走 Prism 转译。
+            - **全原生 ARM64 (PE `0xAA64`)**：主程序、辅助工具、`foundation-panel` 控制面板及 `ZakoVDD` / `nefconw.exe` 全部为原生编译，不走 Prism 转译。
+            - **内置原生虚拟显示器 (`ZakoVDD v0.18.2` ARM64)**：`ZakoVDD` 为 UMDF 2 (`IddCx`) 纯用户态驱动，打开控制面板即可一键安装/管理并启用串流动态建屏与共享纹理直采，**无需关闭安全启动或开启测试签名**。
             - **高通硬编开箱即用**：内置 `Native MFT (mf_native)`（含高通 `CameraRecord` CFR 防丢帧修复）与 FFmpeg `Media Foundation`，默认自动优先探测并启用硬件编码（支持 H.264 / HEVC SDR）。
             - **同步最新上游特性**：包含串流隐私屏（自动熄屏/隐私海报）、IPv6 直连、目录映射共享、Web UI 编码器切换卡片等全部 12 月更新。
-            - **安全驱动助手**：内置 `drivers/install-signed-arm64-drivers.ps1`，支持一键验证并安装官方原厂签名的 `ViGEmBus` 与 `usbip-win2` ARM64 驱动，无需关闭安全启动或开启测试签名。
+            - **安全驱动助手**：内置 `drivers/install-signed-arm64-drivers.ps1`，支持一键验证并安装官方原厂签名的 `ViGEmBus` 与 `usbip-win2` ARM64 驱动。
 
             ### 使用提示
             1. 解压压缩包后，先直接运行 `sunshine.exe`（请勿运行针对 x64 的 `install_portable.bat`）。
-            2. 再运行 `assets\gui\sunshine-gui.exe` 打开桌面控制面板（需要系统带有 Edge WebView2 Runtime）。
-            3. 如需虚拟显示器且不想开启测试签名，可额外安装带 ARM64 签名的 [Virtual-Display-Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases)。
+            2. 再运行 `assets\gui\sunshine-gui.exe` 打开桌面控制面板（需要系统带有 Edge WebView2 Runtime），可在面板「虚拟显示器」页一键安装随包 `ZakoVDD`。
