@@ -93,6 +93,9 @@
         "VDD_DRIVER_ASSET_NAME": "zakovdd.zip",
         "VDD_WIN10_DRIVER_ASSET_NAME": "zakovdd.zip"
       },
+      "cmake_alternatives": {
+        "VDD_DRIVER_ASSET_NAME": ["zakovdd-arm64.zip"]
+      },
       "packaged_at": ["scripts/driver/latest", "scripts/driver/win10", "tools/vulkan_hdr"]
     },
     {

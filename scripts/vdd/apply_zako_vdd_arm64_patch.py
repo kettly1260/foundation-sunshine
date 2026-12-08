@@ -152,7 +152,9 @@ def patch_vcxproj(vcxproj_path: Path) -> None:
             existing_cfgs[arm_key] = arm_el
 
     existing_conditions = {
-        (child.tag, child.get("Condition", "")) for child in root if child.get("Condition")
+        (child.tag, child.get("Label", ""), child.get("Condition", ""))
+        for child in root
+        if child.get("Condition")
     }
     cloned_count = 0
     children_snapshot = list(root)
@@ -168,11 +170,14 @@ def patch_vcxproj(vcxproj_path: Path) -> None:
         if matched_cfg is None:
             continue
 
+        label = child.get("Label", "")
         arm_cond = cond.replace(f"{matched_cfg}|x64", f"{matched_cfg}|ARM64")
-        if (child.tag, arm_cond) in existing_conditions:
+        if (child.tag, label, arm_cond) in existing_conditions:
             # Find existing ARM64 element to still enforce required flags idempotently
             arm_child = next(
-                el for el in root if el.tag == child.tag and el.get("Condition", "") == arm_cond
+                el
+                for el in root
+                if (el.tag, el.get("Label", ""), el.get("Condition", "")) == (child.tag, label, arm_cond)
             )
         else:
             if child.tag not in (
@@ -185,11 +190,9 @@ def patch_vcxproj(vcxproj_path: Path) -> None:
             arm_child.set("Condition", arm_cond)
             insert_at = list(root).index(child) + 1
             root.insert(insert_at, arm_child)
-            existing_conditions.add((child.tag, arm_cond))
+            existing_conditions.add((child.tag, label, arm_cond))
             cloned_count += 1
 
-        if child.tag == NS_TAG + "PropertyGroup" and arm_child.get("Label") == "Configuration":
-            set_or_add_child(arm_child, "Driver_SpectreMitigation", "false")
         if child.tag == NS_TAG + "PropertyGroup" and arm_child.find(NS_TAG + "RunCodeAnalysis") is not None:
             set_or_add_child(arm_child, "RunCodeAnalysis", "false")
         if child.tag == NS_TAG + "ItemDefinitionGroup":
@@ -199,8 +202,18 @@ def patch_vcxproj(vcxproj_path: Path) -> None:
 
     tree.write(vcxproj_path, encoding="utf-8", xml_declaration=True)
     text = vcxproj_path.read_text(encoding="utf-8")
-    if "Debug|ARM64" not in text or "Release|ARM64" not in text:
-        raise RuntimeError("Failed to persist ARM64 configurations into ZakoVDD.vcxproj")
+    if text.count("Debug|ARM64") != 5 or text.count("Release|ARM64") != 5:
+        raise RuntimeError(
+            f"Unexpected ARM64 group count in ZakoVDD.vcxproj: Debug|ARM64={text.count('Debug|ARM64')}, Release|ARM64={text.count('Release|ARM64')}"
+        )
+    if not re.search(
+        r'<PropertyGroup\b[^>]*Label="Configuration"[^>]*ARM64[^>]*>[\s\S]*?<IndirectDisplayDriver>true</IndirectDisplayDriver>[\s\S]*?<UMDF_VERSION_MAJOR>2</UMDF_VERSION_MAJOR>',
+        text,
+    ) and not re.search(
+        r'<PropertyGroup\b[^>]*Condition="[^"]*ARM64[^"]*"[^>]*Label="Configuration"[^>]*>[\s\S]*?<UMDF_VERSION_MAJOR>2</UMDF_VERSION_MAJOR>[\s\S]*?<IndirectDisplayDriver>true</IndirectDisplayDriver>',
+        text,
+    ):
+        raise RuntimeError("ARM64 Configuration PropertyGroup misses UMDF_VERSION_MAJOR=2 or IndirectDisplayDriver=true")
     print(f"Patched ZakoVDD.vcxproj (newly cloned groups: {cloned_count})")
 
 
@@ -247,10 +260,10 @@ def main() -> int:
     n_consumers = patch_consumer_bats(repo / "tools")
     patch_test_exec_guards(repo / "tools")
 
-    # Sanity check: ensure no unguarded PREfast/Spectre=Spectre leaked into ARM64 groups
+    # Sanity check: ensure every ARM64 ProjectConfiguration + PropertyGroups + ItemDefinitionGroup were instantiated
     vcxproj_text = (repo / "ZakoVDD" / "ZakoVDD.vcxproj").read_text(encoding="utf-8")
-    if re.search(r"ARM64[\s\S]{0,600}?<Driver_SpectreMitigation>Spectre</Driver_SpectreMitigation>", vcxproj_text):
-        raise RuntimeError("ARM64 configuration still sets Driver_SpectreMitigation=Spectre")
+    if vcxproj_text.count("Debug|ARM64") != 5 or vcxproj_text.count("Release|ARM64") != 5:
+        raise RuntimeError("ZakoVDD.vcxproj missing expected ARM64 configuration groups")
 
     print(f"Applied ARM64 patch to {repo} ({n_consumers} consumer scripts updated).")
     return 0

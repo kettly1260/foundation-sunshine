@@ -190,6 +190,7 @@ def stage_workflows(ctx: CheckContext) -> None:
         "scripts/ci/preflight-arm64.py",
         "scripts/woa/install-signed-arm64-drivers.ps1",
         "src_assets/windows/misc/vdd/vdd-device-helper.ps1",
+        "third_party/licenses/manifest.json",
         "README-WOA-ARM64.md",
     ]
     for rel in lf_checked:
@@ -230,6 +231,17 @@ def stage_cmake(ctx: CheckContext) -> None:
     fetch_drv = read_text(ROOT / "cmake/packaging/FetchDriverDeps.cmake")
     if "zakovdd-arm64.zip" not in fetch_drv or "_nefcon_arch" not in fetch_drv or '"ARM64"' not in fetch_drv:
         ctx.fail(stage, "cmake/packaging/FetchDriverDeps.cmake lacks ARM64 zakovdd-arm64.zip or ARM64 nefconw.exe selection")
+
+    lic_script = ROOT / "scripts/ci/check-third-party-licenses.py"
+    for pin_val in ("zakovdd-arm64.zip", "zakovdd.zip"):
+        proc = subprocess.run(
+            [sys.executable, str(lic_script), "--root", str(ROOT), "--pin", f"VDD_DRIVER_ASSET_NAME={pin_val}"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            ctx.fail(stage, f"check-third-party-licenses.py failed for {pin_val}: {(proc.stdout + proc.stderr).strip()}")
 
     wf_text = read_text(ROOT / ".github/workflows/release-windows-arm64.yml")
     if "build-vdd-arm64" not in wf_text or "needs: [build-core-arm64, build-gui-arm64, build-vdd-arm64]" not in wf_text:
@@ -623,6 +635,67 @@ def stage_webui_and_scripts(ctx: CheckContext) -> None:
     vdd_helper = read_text(ROOT / "src_assets/windows/misc/vdd/vdd-device-helper.ps1")
     if "TrustedPublisher" not in vdd_helper:
         ctx.fail(stage, "src_assets/windows/misc/vdd/vdd-device-helper.ps1 must import ZakoVDD.cer into TrustedPublisher")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        z_tmp = Path(tmp)
+        (z_tmp / "ZakoVDD").mkdir()
+        (z_tmp / "ZakoVDD.sln").write_text(
+            "\n".join(
+                [
+                    "Microsoft Visual Studio Solution File, Format Version 12.00",
+                    "Global",
+                    "\tGlobalSection(SolutionConfigurationPlatforms) = preSolution",
+                    "\t\tDebug|x64 = Debug|x64",
+                    "\t\tRelease|x64 = Release|x64",
+                    "\tEndGlobalSection",
+                    "\tGlobalSection(ProjectConfigurationPlatforms) = postSolution",
+                    "\t\t{2D54CB75-8B17-4F11-97DC-847B0244CD46}.Debug|x64.ActiveCfg = Debug|x64",
+                    "\t\t{2D54CB75-8B17-4F11-97DC-847B0244CD46}.Release|x64.ActiveCfg = Release|x64",
+                    "\tEndGlobalSection",
+                    "EndGlobal",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        (z_tmp / "ZakoVDD/ZakoVDD.vcxproj").write_text(
+            """<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64"><Configuration>Debug</Configuration><Platform>x64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64"><Configuration>Release</Configuration><Platform>x64</Platform></ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="PropertySheets" Condition="'$(Configuration)|$(Platform)'=='Debug|x64'"><DriverTargetPlatform>Universal</DriverTargetPlatform></PropertyGroup>
+  <PropertyGroup Label="PropertySheets" Condition="'$(Configuration)|$(Platform)'=='Release|x64'"><DriverTargetPlatform>Universal</DriverTargetPlatform></PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'" Label="Configuration"><UMDF_VERSION_MAJOR>2</UMDF_VERSION_MAJOR><IndirectDisplayDriver>true</IndirectDisplayDriver></PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'" Label="Configuration"><UMDF_VERSION_MAJOR>2</UMDF_VERSION_MAJOR><IndirectDisplayDriver>true</IndirectDisplayDriver></PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'"><RunCodeAnalysis>true</RunCodeAnalysis></PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'"><RunCodeAnalysis>true</RunCodeAnalysis></PropertyGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'"><ClCompile><EnablePREfast>true</EnablePREfast></ClCompile></ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'"><ClCompile><EnablePREfast>true</EnablePREfast></ClCompile></ItemDefinitionGroup>
+</Project>
+""",
+            encoding="utf-8",
+        )
+        tools_root = z_tmp / "tools"
+        for t in ("edid_test", "mode_refresh_test", "vulkan_hdr_policy_test", "vulkan_hdr_probe", "vulkan_hdr_bridge", "vdd_command", "desktop_hdr_capture", "vdd_capture_test"):
+            (tools_root / t).mkdir(parents=True)
+            (tools_root / t / "build_consumer.bat").write_text("@echo off\r\n", encoding="utf-8")
+        (tools_root / "edid_test" / "build.bat").write_text('"%~dp0build\\edid_test.exe" "%~dp0build"\r\n', encoding="utf-8")
+        (tools_root / "mode_refresh_test" / "build.bat").write_text('"%~dp0build\\mode_refresh_test.exe"\r\n', encoding="utf-8")
+        (tools_root / "vulkan_hdr_policy_test" / "build.bat").write_text("build\\vulkan_hdr_policy_test.exe\r\n", encoding="utf-8")
+        for run_idx in range(2):
+            p_res = subprocess.run(
+                [sys.executable, str(ROOT / "scripts/vdd/apply_zako_vdd_arm64_patch.py"), str(z_tmp)],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+            )
+            if p_res.returncode != 0:
+                ctx.fail(stage, f"apply_zako_vdd_arm64_patch.py run #{run_idx + 1} failed: {(p_res.stdout + p_res.stderr).strip()}")
+                break
+        patched_v = (z_tmp / "ZakoVDD/ZakoVDD.vcxproj").read_text(encoding="utf-8")
+        if patched_v.count("Debug|ARM64") != 5 or patched_v.count("Release|ARM64") != 5:
+            ctx.fail(stage, "apply_zako_vdd_arm64_patch.py did not emit 5 Debug|ARM64 and 5 Release|ARM64 blocks")
 
 
 def main() -> int:

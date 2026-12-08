@@ -391,8 +391,20 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          msbuild 'zako-vdd\ZakoVDD.sln' /m /p:Configuration=Release /p:Platform=ARM64 /p:SignMode=Off /p:RunCodeAnalysis=false /p:EnableCodeAnalysis=false /v:minimal
-          if ($LASTEXITCODE -ne 0) { throw "ZakoVDD ARM64 driver build failed ($LASTEXITCODE)" }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsInstall = & $vswhere -products * -requires Microsoft.Component.MSBuild -version '[17.0,18.0)' -property installationPath -latest
+          $spectreArgs = @()
+          if (-not $vsInstall -or -not (Get-ChildItem (Join-Path $vsInstall 'VC\Tools\MSVC\*\lib\arm64\spectre') -Directory -ErrorAction SilentlyContinue)) {
+            Write-Host 'ARM64 Spectre libraries not installed on runner; disabling Spectre mitigation for ZakoVDD ARM64 build.'
+            $spectreArgs = @('/p:SpectreMitigation=false', '/p:Driver_SpectreMitigation=false')
+          }
+          msbuild 'zako-vdd\ZakoVDD.sln' /m /p:Configuration=Release /p:Platform=ARM64 /p:SignMode=Off /p:RunCodeAnalysis=false /p:EnableCodeAnalysis=false @spectreArgs /v:minimal *>&1 | Tee-Object -FilePath build-vdd.log
+          if ($LASTEXITCODE -ne 0) {
+            Select-String -Path build-vdd.log -Pattern 'error [A-Z]+\d+:|fatal error|MSB\d+:|LINK :' | Select-Object -First 10 | ForEach-Object {
+              Write-Host "::error::$($_.Line)"
+            }
+            throw "ZakoVDD ARM64 driver build failed ($LASTEXITCODE)"
+          }
           foreach ($tool in @(
             'edid_test',
             'mode_refresh_test',
@@ -405,8 +417,13 @@ jobs:
           )) {
             $bat = Join-Path (Get-Location).Path "zako-vdd\tools\$tool\build_consumer.bat"
             Write-Host "==> Building ARM64 tool: $tool"
-            & cmd.exe /c "call `"$bat`" ARM64"
-            if ($LASTEXITCODE -ne 0) { throw "ARM64 build failed for tool $tool ($LASTEXITCODE)" }
+            & cmd.exe /c "call `"$bat`" ARM64" 2>&1 | Tee-Object -FilePath build-vdd-tool.log
+            if ($LASTEXITCODE -ne 0) {
+              Select-String -Path build-vdd-tool.log -Pattern 'error [A-Z]+\d+:|fatal error|LINK :|failed' | Select-Object -First 8 | ForEach-Object {
+                Write-Host "::error::$($_.Line)"
+              }
+              throw "ARM64 build failed for tool $tool ($LASTEXITCODE)"
+            }
           }
 
       - name: Sign ARM64 ZakoVDD, generate catalog, and bundle ARM64 nefcon
